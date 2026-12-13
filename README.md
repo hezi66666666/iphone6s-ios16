@@ -30,9 +30,11 @@ build. Both 4.7-inch 6s board variants (N71 and N71m) are patched; this does not
 add 6s Plus support. `AUDIO=off` skips the audio transplant, `SEP_SOURCE=j71`
 switches to the iPad 5 SEP.
 
-Cellular is not expected to work: the iPad kernel has no N71 baseband kexts and
-this port does not add them. Device-specific camera and jetsam files are copied
-from the stock 6s rootfs by the `.*n71.*` sweep, not from the iPhone 8 rootfs.
+Cellular is not expected to work in this builder path: the iPad kernel has no
+N71 baseband kexts and this port does not add them. The validated yigitzra1n
+path (see `docs/BOOT_6S.md`) has working cellular data, but phone calls do not
+work. Device-specific camera and jetsam files are copied from the stock 6s
+rootfs by the `.*n71.*` sweep, not from the iPhone 8 rootfs.
 
 The 6s path is a bring-up scaffold: kernel stages are verified against the real
 15.8.8 / 16.1 kernels, but the full restore has not been validated on hardware.
@@ -41,11 +43,15 @@ list of remaining risks.
 
 ## Validated 6s boot runbook
 
-The chain that actually reached the iOS 16.7.16 lock screen on an N71AP iPhone
-6s is documented separately in [docs/BOOT_6S.md](docs/BOOT_6S.md). It uses
-yigitzra1n + a hybrid system image, not the IPSW produced by this builder.
-Device-unique identifiers (ECID / UDID / serial) are intentionally redacted
-there.
+完整中文步骤（从 stock 15.8.8 安装到 iOS 16.7.16，包含 DFU、hybrid 镜像、
+tethered 启动、排错和降级）见 **[docs/BOOT_6S.md](docs/BOOT_6S.md)**。
+这条路线使用 yigitzra1n + hybrid 系统镜像，不是本仓库构建器产出的 IPSW。
+文档中的 ECID / UDID / 序列号均已脱敏。
+
+English summary: **[docs/BOOT_6S.en.md](docs/BOOT_6S.en.md)**。
+
+实测状态（N71AP，iOS 16.7.16）：蜂窝数据可用但电话不可用；扬声器/音频
+播放可用但麦克风不可用；Touch ID 不可用。
 
 # Requirements
 
