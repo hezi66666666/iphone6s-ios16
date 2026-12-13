@@ -70,7 +70,8 @@ iPhone 6s（N71 / N71m）iOS 16 实机移植与源码记录仓库，基于
 
 完整中文步骤见 **[docs/BOOT_6S.md](docs/BOOT_6S.md)**，包括从 stock
 iOS 15.8.8 安装到 16.7.16、DFU、hybrid 镜像、pteblock 备份、tethered
-启动、排错和降级。
+启动、排错和降级。镜像本身怎么拼、驱动怎么重链接，见
+**[docs/BUILD_IMAGE.md](docs/BUILD_IMAGE.md)**。
 
 核心命令：
 
@@ -109,6 +110,7 @@ GitHub 账号下只有 `iphone6s-ios16` 这一个远端仓库；本地围绕 6s 
 ## 文档
 
 - **中文完整指南**：[docs/BOOT_6S.md](docs/BOOT_6S.md)
+- **镜像与驱动制作**：[docs/BUILD_IMAGE.md](docs/BUILD_IMAGE.md)
 - **英文简版**：[docs/BOOT_6S.en.md](docs/BOOT_6S.en.md)
 - **多仓库归档说明**：[archive/README.md](archive/README.md)
 
@@ -117,6 +119,7 @@ GitHub 账号下只有 `iphone6s-ios16` 这一个远端仓库；本地围绕 6s 
 ```text
 build-ipsw.sh                 6s / SE 构建脚本
 docs/BOOT_6S.md               中文完整安装与启动指南
+docs/BUILD_IMAGE.md           刷机镜像与驱动制作步骤
 docs/BOOT_6S.en.md            英文简版
 docs/images/                  两张 iPhone 6s 实机截图
 archive/6s-docs/              6s 移植记录、审计、内核验证
