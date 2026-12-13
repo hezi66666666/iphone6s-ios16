@@ -97,6 +97,15 @@ iOS 15.8.8 安装到 16.7.16、DFU、hybrid 镜像、pteblock 备份、tethered
 - 每次关机/断电/崩溃重启，都要接电脑重新引导。
 - pteblock 生成后执行 `./yigitzra1n.sh export-block` 备份，丢了会很麻烦。
 
+## 仓库合并
+
+GitHub 账号下只有 `iphone6s-ios16` 这一个远端仓库；本地围绕 6s / 6SP 的
+多个工程目录，已经按“文档、补丁、脚本、关键源码”合并进本仓库，没有把
+近 600MB 的构建产物和第三方二进制重复上传。
+
+- 合并清单与取舍：[archive/REPOS.md](archive/REPOS.md)
+- 归档目录说明：[archive/README.md](archive/README.md)
+
 ## 文档
 
 - **中文完整指南**：[docs/BOOT_6S.md](docs/BOOT_6S.md)
@@ -109,11 +118,13 @@ iOS 15.8.8 安装到 16.7.16、DFU、hybrid 镜像、pteblock 备份、tethered
 build-ipsw.sh                 6s / SE 构建脚本
 docs/BOOT_6S.md               中文完整安装与启动指南
 docs/BOOT_6S.en.md            英文简版
-docs/PORT_6S.md               6s 移植技术说明与证据表
 docs/images/                  两张 iPhone 6s 实机截图
 archive/6s-docs/              6s 移植记录、审计、内核验证
 archive/6s-patches/           6s 历史补丁
-archive/6sp/                  6SP N66mAP 文档、补丁和脚本
+archive/6s-deploy/            6s macOS 部署脚本
+archive/6sp/                  6SP N66mAP 文档、补丁、脚本和源码说明
+archive/yigitzra1n/           成功路线所用工具文本源码
+archive/plusra1n/             plusra1n 说明与移植笔记
 obsoletepatch/                旧补丁
 patchsrc/                     内核/设备树/音频/触摸等补丁与 6 个 .json.gz profile
 tools/                        构建、校验、DeviceTree 与 profile 工具
