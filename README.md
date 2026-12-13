@@ -1,160 +1,159 @@
 # iphone6s-ios16
 
-iPhone 6s (N71/N71m) iOS 16 builder, forked from
-[pwnerblu/iphonese-ios16](https://github.com/pwnerblu/iphonese-ios16).
+iPhone 6s（N71 / N71m）iOS 16 构建与实机移植仓库，基于
+[pwnerblu/iphonese-ios16](https://github.com/pwnerblu/iphonese-ios16) 扩展。
 
-> **Source-only repository.** Apple IPSWs, restore images, build products,
-> SHSH tickets, activation records and other device-bound material are not
-> included. Download the IPSWs from Apple's CDN yourself.
+> **仅源码仓库。** 不包含 Apple IPSW、恢复镜像、构建产物、SHSH、激活文件
+> 等设备绑定材料。IPSW 请自行从 Apple CDN 下载。
 
-iOS 16, on a 4-inch iPhone!
+**状态：已在 iPhone 6s（N71AP，三星 A9）实机验证，运行 iOS 16.7.16。**
 
-And no, this is not for iPhone 5S.
+本次上机验证走的是 **yigitzra1n + hybrid 系统镜像** 路线，属于 tethered
+启动；不是本仓库 `DEVICE=6s` 构建器直接产出的 IPSW。构建器本身仍是源码级
+bring-up，尚未完成端到端 restore。
 
-This creates a custom iOS 16 restore IPSW for iPhone SE 1st generation for tether upgrading unofficially.
-The iPhone 6s target is a bring-up scaffold, not a daily-driver release.
+## 实机截图
 
-# iPhone 6s (N71) support
+<p align="center">
+  <img src="https://aka.doubaocdn.com/s/T3Fz2X5bIp" width="45%" alt="iPhone 6s 关于本机（上）" />
+  <img src="https://aka.doubaocdn.com/s/4tVgquXGYF" width="45%" alt="iPhone 6s 关于本机（下）" />
+</p>
 
-This fork also builds for the iPhone 6s with the same method:
+左：关于本机（上）；右：关于本机（下）。截图里的 IMEI / ICCID / MEID /
+序列号已经打码。
+
+## 设备信息
+
+| 项目 | 值 |
+| --- | --- |
+| 机型 | `iPhone8,1`（iPhone 6s，4.7 英寸） |
+| 主板 | `N71AP` |
+| SoC | Apple A9（三星代工） |
+| CPID | `0x8000` |
+| BDID | `0x04` |
+| 系统 | iOS `16.7.16`（`20H392`） |
+| Bootrom | checkm8，tethered |
+| SEP | 15.8.8 `n71` 固件 |
+| 锁屏密码 | 无 |
+| 激活状态 | 已激活 |
+| 唯一标识 | ECID / UDID / 序列号未公开 |
+
+## 实测功能状态
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| 蜂窝数据 | **可用** | 实测能走流量上网 |
+| 电话呼叫 | **不可用** | 有数据，但打不了电话 |
+| 扬声器 / 音频播放 | **可用** | 实测有声音 |
+| 麦克风 | **不可用** | 录音、送话、语音输入没有输入 |
+| Wi-Fi | 可用 | 开机后可联网 |
+| 触摸 | 可用 | 可正常进入桌面操作 |
+| Touch ID | 不可用 | 6s 移植的已知限制 |
+| 蓝牙 / 相机 | 未单独记录 | 本次没有逐项复测 |
+
+这台 6s 目前的定位是：**能上网、能外放、能操作的 iOS 16 实验机，
+但不能当电话用，也不能当录音/语音输入设备用。**
+
+## 两条路线
+
+### 路线 A：yigitzra1n（本次实机验证）
+
+完整中文步骤见 **[docs/BOOT_6S.md](docs/BOOT_6S.md)**，包括从 stock
+iOS 15.8.8 安装到 16.7.16、DFU、hybrid 镜像、pteblock 备份、tethered
+启动、排错和降级。
+
+核心命令：
 
 ```bash
+# 1. 环境检查
+./yigitzra1n.sh doctor
+
+# 2. 构建 hybrid 镜像
+./yigitzra1n.sh prepare
+
+# 3. 安装到 iPhone 6s（会清空数据，手机需在 15.8.8）
+./yigitzra1n.sh install
+
+# 4. 每次冷启动：先手动进 DFU，再执行
+./yigitzra1n.sh boot
+```
+
+要点：
+
+- 手机必须是 4.7 英寸 iPhone 6s（`iPhone8,1` / `N71AP`），不是 6s Plus。
+- 安装前必须是 stock iOS 15.8.8。
+- `install` 会清空数据，先备份。
+- 必须关闭“查找我的 iPhone”，否则装完可能卡激活锁。
+- 每次关机/断电/崩溃重启，都要接电脑重新引导。
+- pteblock 生成后执行 `./yigitzra1n.sh export-block` 备份，丢了会很麻烦。
+
+### 路线 B：本仓库 `DEVICE=6s` 构建器（源码级，未完成整机 restore）
+
+本仓库的 `build-ipsw.sh` 是从 iPhone SE 1 构建器扩展出来的 6s 源码级移植，
+产出可恢复的 IPSW。它和路线 A **不是同一个东西**。
+
+```bash
+chmod +x build-ipsw.sh
 DEVICE=6s ./build-ipsw.sh
 ```
 
-Use the [iPhone 6s 15.8.8 IPSW](https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77510/5D4563BF-445C-4D8D-AF56-0BAC336265F3/iPhone_4.7_15.8.8_19H422_Restore.ipsw)
-as the stock base. The N71 and N71m iBoot KBAG keys for 19H422 are public
-firmware keys and are baked into the 6s profile, so no key export is needed.
-Set `N71_IBOOT_KBAG` / `N71M_IBOOT_KBAG` only to override them for a different
-build. Both 4.7-inch 6s board variants (N71 and N71m) are patched; this does not
-add 6s Plus support. `AUDIO=off` skips the audio transplant, `SEP_SOURCE=j71`
-switches to the iPad 5 SEP.
+可选开关：
 
-Cellular is not expected to work in this builder path: the iPad kernel has no
-N71 baseband kexts and this port does not add them. The validated yigitzra1n
-path (see `docs/BOOT_6S.md`) has working cellular data, but phone calls do not
-work. Device-specific camera and jetsam files are copied from the stock 6s
-rootfs by the `.*n71.*` sweep, not from the iPhone 8 rootfs.
-
-The 6s path is a bring-up scaffold: kernel stages are verified against the real
-15.8.8 / 16.1 kernels, but the full restore has not been validated on hardware.
-See [docs/PORT_6S.md](docs/PORT_6S.md) for the evidence table and the exact
-list of remaining risks.
-
-## Validated 6s boot runbook
-
-完整中文步骤（从 stock 15.8.8 安装到 iOS 16.7.16，包含 DFU、hybrid 镜像、
-tethered 启动、排错和降级）见 **[docs/BOOT_6S.md](docs/BOOT_6S.md)**。
-这条路线使用 yigitzra1n + hybrid 系统镜像，不是本仓库构建器产出的 IPSW。
-文档中的 ECID / UDID / 序列号均已脱敏。
-
-English summary: **[docs/BOOT_6S.en.md](docs/BOOT_6S.en.md)**。
-
-实测状态（N71AP，iOS 16.7.16）：蜂窝数据可用但电话不可用；扬声器/音频
-播放可用但麦克风不可用；Touch ID 不可用。
-
-# Requirements
-
-A Mac/Hackintosh on macOS 12 Monterey or newer. macOS 12 works (the builder only needs `hdiutil`, `asr`, `plutil`, and the Command Line Tools `python3` 3.9); macOS 14+ is upstream's recommendation.
-
-At least 40-50GB of free space.
-
-`python3` (used by the audio driver port, the one shipped with macOS / Xcode Command Line Tools is fine).
-
-Common sense
-
-# IPSWs needed
-
-[iPhone SE 15.8.8 IPSW](https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77321/C113B49D-5014-4DEA-9C43-9AA3D772355B/iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw)
-
-## iOS 16.1
-
-[iPhone 8 16.1 IPSW](https://updates.cdn-apple.com/2022FallFCS/fullrestores/012-93302/55AD63F9-AC84-4990-8CD8-4025CE5454DE/iPhone_4.7_P3_16.1_20B82_Restore.ipsw)
-
-[iPad 5 16.1 IPSW](https://updates.cdn-apple.com/2022FallFCS/fullrestores/012-93170/0E98AA01-052C-470B-9A14-7D610C1A97C6/iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw)
-
-## iOS 16.2
-
-[iPhone 8 16.2 IPSW](https://updates.cdn-apple.com/2022FallFCS/fullrestores/032-13972/5EFD89AE-7C97-4708-95D4-3E24BEE08024/iPhone_4.7_P3_16.2_20C65_Restore.ipsw)
-
-[iPad 5 16.2 IPSW](https://updates.cdn-apple.com/2022FallFCS/fullrestores/032-14002/C873A37F-C971-4460-94F2-33F2F7FDF39F/iPad_64bit_TouchID_ASTC_16.2_20C65_Restore.ipsw)
-
-## iOS 16.3
-
-[iPhone 8 16.3 IPSW](https://updates.cdn-apple.com/2023WinterFCS/fullrestores/032-36262/2C10DC57-1287-4AC5-888F-D4A3D3FE21F0/iPhone_4.7_P3_16.3_20D47_Restore.ipsw)
-
-[iPad 5 16.3 IPSW](https://updates.cdn-apple.com/2023WinterFCS/fullrestores/032-35931/D81C1CE6-B15E-4DC7-8687-F44833F4731F/iPad_64bit_TouchID_ASTC_16.3_20D47_Restore.ipsw)
-
-## iOS 16.4
-
-[iPhone 8 16.4 IPSW](https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-67540/D9CF38D3-6AD5-48E2-9483-68E07376FF54/iPhone_4.7_P3_16.4_20E247_Restore.ipsw)
-
-[iPad 5 16.4 IPSW](https://updates.cdn-apple.com/2023WinterSeed/fullrestores/032-66085/99FA6CBE-2B96-4A78-B677-9B11D4C0E09C/iPad_64bit_TouchID_ASTC_16.4_20E246_Restore.ipsw)
-
-## iOS 16.5
-
-[iPhone 8 16.5 IPSW](https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85662/3AF4C04F-D804-4EC7-8289-7DBD52EB3B9E/iPhone_4.7_P3_16.5_20F66_Restore.ipsw)
-
-[iPad 5 16.5 IPSW](https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85178/78BCB6E3-2808-4BB6-A86C-2EFB9A4826F0/iPad_64bit_TouchID_ASTC_16.5_20F66_Restore.ipsw)
-
-## iOS 16.6
-
-[iPhone 8 16.6 IPSW](https://updates.cdn-apple.com/2023SummerFCS/fullrestores/042-17993/4DBF8FAB-FDDB-4055-8F2E-D1C9245F38C7/iPhone_4.7_P3_16.6_20G75_Restore.ipsw)
-
-[iPad 5 16.6 IPSW](https://updates.cdn-apple.com/2023SummerFCS/fullrestores/042-17999/66C3164F-AFDE-493B-B51B-6F31DEB70297/iPad_64bit_TouchID_ASTC_16.6_20G75_Restore.ipsw)
-
-Place these inside the downloaded repo.
-
-# Usage
-
-Assuming all IPSWs are present, here is the usage!
-
-`chmod +x build-ipsw.sh`
-
-`./build-ipsw.sh`
-
-When it gets to this prompt:
-
-```
-Which iOS version would you like to make custom IPSW for?
-1. iOS 16.1
-2. iOS 16.2
-3. iOS 16.3
-4. iOS 16.4
-5. iOS 16.5
-6. iOS 16.6
-Please input an option (1-6):
+```bash
+AUDIO=off        # 跳过音频移植
+AUDIO=on         # 强制使用 SE 15.8.8 donor 做音频
+SEP_SOURCE=j71   # 使用 iPad 5 的 j71 SEP
 ```
 
-Input the option for the specific 16.x version you've downloaded.
+构建前提：
 
-# What works
+- macOS 12 Monterey 或更新，至少 50GB 空闲；
+- `python3` 3.9+；
+- IPSW 放在仓库根目录：
+  - `iPhone_4.7_15.8.8_19H422_Restore.ipsw`（6s stock 基底）
+  - `iPhone_4.7_P3_16.x_*_Restore.ipsw`（iPhone 8 系统卷）
+  - `iPad_64bit_TouchID_ASTC_16.x_*_Restore.ipsw`（iPad 5 内核）
+  - `iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw`（仅 `AUDIO=on` 时需要）
 
-- Baseband (cellular functionality is NOT fully tested, as my SE 1 is carrier locked to AT&T)
-- Camera (thanks to [awazustamin](https://github.com/awazustamin) for [the PR!](https://github.com/pwnerblu/iphonese-ios16/pull/4))
-- Wallpaper (thanks to [awazustamin](https://github.com/awazustamin) for [the PR!](https://github.com/pwnerblu/iphonese-ios16/pull/2))
-- Jailbreaking (must use palera1n, Dopamine does not work and causes a kernel panic when exploiting the kernel)
-- Flashlight
-- Bluetooth
-- Device audio (speaker)
-- Wi-Fi (TSMC units work fine, Samsung units have issues with Wi-Fi, see [this issue](https://github.com/pwnerblu/iphonese-ios16/issues/13) for details)
-- Apple services
-- SEP
-- Touch ID
+输出 `iPhone_4.7_64bit_16.x_<build>_Restore.ipsw`，用 turdus merula
+（`https://sep.lol`）做 tether restore。
 
-# What does not work
+注意：这条构建器路线目前**没有**在 6s 实机上完成端到端验证；已经上机验证的
+是路线 A。构建器已知限制包括蜂窝通话不可用、音频/麦克风移植未完成等。
 
-- Microphone
-- Other things I have not tested. They may have issues.
+## 文档
 
-This is an incomplete project, and still has issues. Do not try this on a main device. Proof Of Concept.
+- **中文完整指南**：[docs/BOOT_6S.md](docs/BOOT_6S.md)
+- **英文简版**：[docs/BOOT_6S.en.md](docs/BOOT_6S.en.md)
+- **6s 移植技术说明**：[docs/PORT_6S.md](docs/PORT_6S.md)
 
-After `iPhone_4.0_64bit_16.1_20B82_Restore.ipsw` is created, tether restore this with [turdus merula](https://sep.lol).
+## 仓库内容
 
-# Upstream and licensing
+```text
+build-ipsw.sh                 6s / SE 构建脚本
+docs/BOOT_6S.md               中文完整安装与启动指南
+docs/BOOT_6S.en.md            英文简版
+docs/PORT_6S.md               6s 移植技术说明与证据表
+obsoletepatch/                旧补丁
+patchsrc/                     内核/设备树/音频/触摸等补丁与 6 个 .json.gz profile
+tools/                        构建、校验、DeviceTree 与 profile 工具
+```
 
-This is a fork of [pwnerblu/iphonese-ios16](https://github.com/pwnerblu/iphonese-ios16).
-The upstream repository does not ship a `LICENSE` file, so this fork does not
-relicense upstream code. The N71/N71m device profile, touch transplant,
-macOS 12 compatibility changes and 6s documentation are published for research
-and testing; no warranty is provided.
+## 已知限制
+
+- **必须 tethered**：关机/断电/崩溃后不能自己启动，必须接电脑。
+- **电话不可用**：蜂窝数据可用，但打不了电话。
+- **麦克风不可用**：音频播放正常，但麦克风没有输入。
+- **Touch ID 不可用**：SEP 仍是 15.8.8。
+- **不要 OTA 更新**：会破坏 hybrid 布局。
+- **不要“抹掉所有内容和设置”**：会破坏分区/激活状态。
+- **不要直接 DFU 恢复**：除非就是要回 stock 15.8.8，并且先执行 `uninstall`。
+- **6s Plus 不适用**：`N66mAP` 是另一块板，不要混用 N71 文件。
+- **不是日常主力机**：研究/实验用途，重要数据先备份。
+
+## 上游与许可
+
+本仓库基于 [pwnerblu/iphonese-ios16](https://github.com/pwnerblu/iphonese-ios16)。
+上游没有提供 `LICENSE` 文件，因此本 fork 不对上游代码重新授权。N71/N71m
+设备 profile、触摸移植、macOS 12 兼容修改和 6s 文档仅用于研究与测试，
+不提供任何保证。
