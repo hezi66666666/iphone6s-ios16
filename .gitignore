@@ -1,0 +1,30 @@
+# Firmware images and derived restore images
+*.ipsw
+*.IPSW
+*.dmg
+*.sha256
+*.sha1
+
+# Build products and mounted roots
+work/
+tmp1/
+tmp2/
+tmp3/
+tmp3clean/
+rootfs15/
+rootfs16/
+rootfs16base/
+*.log
+
+# Local toolchain / virtualenvs
+bin/
+.venv*/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Device-bound material must never be committed
+*.shsh
+*.shsh2
+*activation*
+*ticket*
