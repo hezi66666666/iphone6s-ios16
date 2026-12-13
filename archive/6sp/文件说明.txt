@@ -1,0 +1,8 @@
+6SP（N66mAP / TSMC）iOS 16.7.16 准备包
+
+1. N66mAP_使用说明.md          先读这个：能力边界、Mac 步骤、风险
+2. 6sp-iOS-16-n66map.patch     给 upstream 6sp-iOS-16 的补丁（可干净 apply）
+3. 下载_6SP_iOS16_固件.command  Mac 上双击下载 3 份 IPSW（断点续传 + SHA-1）
+4. 检查_6SP_板型.command       正常模式/DFU 下确认 N66mAP、CPID 0x8003
+
+注意：patch 是研究型首测包，不是保证开机的成品；详情见使用说明。

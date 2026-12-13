@@ -5,8 +5,7 @@ iPhone 6s Plus（`N66mAP`，台积电 A9）和 iPhone SE 第一代不适用，�
 pteblock、DeviceTree、iBoot 或 SEP 文件。
 
 本文记录的是 **已经在一台 N71AP 6s 上实际跑通** 的路线：从 stock iOS 15.8.8
-安装到 iOS 16.7.16，再通过数据线 tethered 启动。另附本仓库 `DEVICE=6s`
-构建器的用法，但那条路线目前只是源码级 bring-up，尚未完成整机验证。
+安装到 iOS 16.7.16，再通过数据线 tethered 启动。
 
 > **重要：这是 tethered 移植，不是日常主力机方案。**
 > 手机一旦完全关机、断电、崩溃重启，就必须重新接电脑引导。
@@ -26,7 +25,7 @@ pteblock、DeviceTree、iBoot 或 SEP 文件。
 | 系统 | iOS `16.7.16`（`20H392`） |
 | Bootrom | checkm8，tethered |
 | SEP | 15.8.8 `n71` 固件（该主板没有可签名的 16.x SEP） |
-| 锁屏密码 | 无 |
+| 锁屏密码 | 无（不要设置密码；Touch ID 不可用） |
 | 激活状态 | 安装前已激活 |
 | 唯一标识 | **ECID / UDID / 序列号不在公开文档中给出** |
 
@@ -41,14 +40,25 @@ pteblock 由安装流程生成，通常位于 `build/engine/block/`。
 | 蜂窝数据 | **可用** | 实测可以走流量上网 |
 | 电话呼叫 | **不可用** | 能使用数据，但打不了电话；VoLTE / CS 回落 / 通话链路未打通 |
 | 扬声器 / 音频播放 | **可用** | 实测有声音 |
-| 麦克风 | **不可用** | 录音、通话送话、语音输入没有输入 |
+| 录音（语音备忘录） | **可用** | 实测可以录音 |
+| 麦克风（通话 / 语音输入 / Siri） | **不可用** | 只有录音 App 能录；通话送话、语音输入、Siri 都不工作 |
+| 语音输入 / Siri | **不可用** | 无法语音输入，也无法用 Siri 唤醒或对话 |
 | Wi-Fi | 可用 | 开机后可联网 |
+| 蓝牙 | **可用** | 实测可以连接蓝牙设备 |
+| 相机拍照 | **可用** | 实测可以拍照 |
+| 录像 | **不可用** | 只能拍照，不能录像 |
+| 指南针 | **可用** | 实测可以正常使用 |
+| Apple ID 登录 | **可用** | 实测可以登录 Apple ID |
+| App Store | **可用** | 实测可以登录并使用 App Store |
 | 触摸 | 可用 | 可以正常进入桌面操作 |
 | Touch ID | 不可用 | 6s 移植的已知限制 |
-| 蓝牙 / 相机 | 未单独记录 | 本次没有逐项复测，不要默认全部正常 |
 
-所以这台 6s 目前的定位是：**能上网、能外放、能操作的 iOS 16 实验机，
-但不能当电话用，也不能当录音/语音输入设备用。**
+所以这台 6s 目前的定位是：**能上网、能外放、能拍照（不能录像）、能录音、
+能连蓝牙、能用指南针，能登录 Apple ID 和 App Store 的 iOS 16 实验机；
+但打不了电话，语音输入和 Siri 用不了，Touch ID 不可用。**
+
+除上表明确标为“可用”的项目外，其余功能一律按**不可用/未验证**处理，
+不要默认它们能工作。
 
 ---
 
@@ -180,7 +190,7 @@ yigitzra1n 的 `prepare` 会自动下载或复用以下三类 IPSW：
 
 ---
 
-## 5. 路线 A：yigitzra1n v3.0.2（本次实测跑通）
+## 5. 成功路线：yigitzra1n v3.0.2（本次实测跑通）
 
 这是本文的主路线。它会把 hybrid iOS 16.7.16 写入 NAND，并在每次冷启动时
 通过 USB 重新引导。
@@ -293,12 +303,20 @@ ls -lh build/engine/block/
 
 - `设置 → 通用 → 关于本机`：系统版本应为 `16.7.16`；
 - Wi-Fi 能联网；
+- 蓝牙能打开并连接设备；
+- 相机能拍照；录像不可用；
+- 指南针能打开并正常指示方向；
+- 语音备忘录能录音；
+- 语音输入和 Siri 不可用（麦克风只在录音时可用）；
+- Apple ID 能登录；
+- App Store 能登录并打开；
 - 扬声器有声音；
 - 触摸正常；
 - 蜂窝数据能走流量；
 - 电话呼叫：本次实测打不了电话，这是已知限制；
-- 麦克风：本次实测没有输入，录音/语音输入不可用；
-- Touch ID：不可用。
+- 麦克风（通话/语音输入/Siri）：不可用；
+- Touch ID：不可用；
+- 锁屏密码：**不要设置**，保持无密码。
 
 建议装好后立刻再执行一次：
 
@@ -502,70 +520,15 @@ idevicerestore -e iPhone_4.7_15.8.8_19H422_Restore.ipsw
 
 ---
 
-## 10. 路线 B：本仓库 `DEVICE=6s` 构建器（未上机验证）
-
-本仓库的 `build-ipsw.sh` 是从 `pwnerblu/iphonese-ios16` 的 SE 构建器扩展出来的
-6s 源码级移植，产出的是一个可恢复的 IPSW。它和上面的 yigitzra1n 路线
-**不是同一个东西**：
-
-- yigitzra1n 路线：本次实际跑通，本文第 5–9 节；
-- 本仓库构建器：内核/设备树/驱动移植已验证到源码和真实固件层面，但完整
-  restore 尚未在 6s 实机上验证。
-
-### 10.1 构建前提
-
-- macOS 12 Monterey 或更新；Hackintosh 也可以；
-- 至少 50GB 空闲；
-- `python3` 3.9+（macOS Command Line Tools 自带）；
-- IPSW 放在仓库根目录：
-  - `iPhone_4.7_15.8.8_19H422_Restore.ipsw`（6s stock 基底）
-  - `iPhone_4.7_P3_16.x_*_Restore.ipsw`（iPhone 8 系统卷）
-  - `iPad_64bit_TouchID_ASTC_16.x_*_Restore.ipsw`（iPad 5 内核）
-  - `iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw`（仅在 `AUDIO=on` 时需要）
-
-IPSW 的具体下载链接见仓库根目录 `README.md` 的 “IPSWs needed”。
-
-### 10.2 构建命令
-
-```bash
-chmod +x build-ipsw.sh
-DEVICE=6s ./build-ipsw.sh
-```
-
-可选开关：
-
-```bash
-AUDIO=off        # 跳过音频移植，不需要 SE 15.8.8 IPSW
-AUDIO=on         # 强制使用 SE 15.8.8 donor 做音频
-SEP_SOURCE=j71   # 使用 iPad 5 的 j71 SEP，而不是默认 j72
-```
-
-脚本会依次做：
-
-1. 检查 macOS 和工具链；
-2. 下载/准备 `img4`、`Kernel64Patcher`、`iBootpatch2` 等；
-3. 解包 6s 15.8.8、iPhone 8 16.x、iPad 16.x 的 IPSW；
-4. 构建 12GB 左右的 APFS 系统卷；
-5. 移植显示/触摸/充电/音频相关 kext；
-6. patch 内核、DeviceTree、iBoot；
-7. 生成 `iPhone_4.7_64bit_16.x_<build>_Restore.ipsw`。
-
-### 10.3 恢复
-
-构建完成后，用 turdus merula（`https://sep.lol`）做 tether restore。
-这条路线目前**没有**在 6s 实机上完成端到端验证，失败点通常在 iBoot patch
-或 SEP 握手，不在内核编辑。
-
-如果你要的是“已经验证能进桌面”的路线，用第 5 节的 yigitzra1n，不要用
-这个构建器。
-
----
-
-## 11. 已知限制（务必阅读）
+## 10. 已知限制（务必阅读）
 
 - **必须 tethered**：关机/断电/崩溃后不能自己启动，必须接电脑。
 - **电话不可用**：本次实测蜂窝数据可用，但打不了电话。
-- **麦克风不可用**：本次实测音频播放正常，但麦克风没有输入。
+- **录像不可用**：相机只能拍照，不能录像。
+- **麦克风只在录音时可用**：语音备忘录能录；通话送话、语音输入、Siri
+  都用不了。
+- **不要设置锁屏密码**：保持无密码。设密码不会带来可用性，反而可能让
+  开机/解锁流程卡住；Touch ID 也不可用。
 - **Touch ID 不可用**：SEP 仍是 15.8.8，Touch ID 不在支持范围。
 - **SEP 相关服务按实验性处理**：密码、Apple Pay、受保护数据等功能即使
   部分可用，也不要当作稳定能力。
@@ -577,7 +540,7 @@ SEP_SOURCE=j71   # 使用 iPad 5 的 j71 SEP，而不是默认 j72
 
 ---
 
-## 12. 速查命令
+## 11. 速查命令
 
 ```bash
 # 环境检查
@@ -619,7 +582,7 @@ YIGITZRA1N_IPSW_DIR="$PWD/build/hybrid_ipsw" \
 
 ---
 
-## 13. 参考与免责声明
+## 12. 参考与免责声明
 
 - yigitzra1n：`https://github.com/yigitocak0-sys/yigitzra1n`
 - turdus merula：`https://sep.lol`

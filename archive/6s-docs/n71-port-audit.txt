@@ -1,0 +1,64 @@
+
+Port audit: iPhone 6s / N71 / iOS 16.1 20B82 (port scaffold)
+  profile file : profiles/n71-20b82.json
+  status       : scaffold  (port_ready=False)
+  device       : iPhone8,1 / N71AP / N71MAP / cpid 0x8000 / A9 / s8000
+  stock base   : iOS 15.8.8 (19H422)
+  target       : iOS 16.1 (20B82) via iPad6,11 / j71sap
+  roles        : bootstrap=iphone6s_bootstrap  target=ipad5_target  donor=iphone8_donor
+
+Capabilities
+  BLOCK  device_query       query a live device over USB
+  BLOCK  kernel_stages      rebuild/transplant kernel stages
+  BLOCK  install_media      prepare root.dmg and Cryptex archives
+  BLOCK  rootfs_patches     reconstruct rootfs compatibility patches
+  BLOCK  device_install     write anything to a device
+
+Firmware inputs (inputs/ipsw)
+  optional, absent iPhone_4.7_15.6_19G71_Restore.ipsw
+                   iPhone8,1 / 15.6 19G71 / 4.91 GiB
+  MISSING          iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw
+                   iPad6,11 / 16.1 20B82 / 5.04 GiB
+  MISSING          iPhone_4.7_P3_16.1_20B82_Restore.ipsw
+                   iPhone10,1 / 16.1 20B82 / 5.34 GiB
+  optional, absent iPhone_4.7_15.8.8_19H422_Restore.ipsw
+                   iPhone8,1 / 15.8.8 19H422 / 4.91 GiB
+
+Bootstrap assets
+  MISSING          resources/sshrd/0x8000.shsh
+
+Required ABI profiles
+  MISSING          profiles/n71-maggie-abi.json
+  MISSING          profiles/n71-homer-uart-abi.json
+  MISSING          profiles/n71-microphone-abi.json
+  MISSING          profiles/n71-d2333-bindings.json
+  MISSING          profiles/n71-virtualmca-bindings.json
+  MISSING          profiles/n71-battery-bindings.json
+
+Kernel analysis
+  MISSING          ABI/byte analysis for this profile (n71-scaffold-unanalysed)
+  MISSING          hash-locked stage chain (0 stages in kernel-stages.n71.json)
+
+Known gaps
+  [BLOCKER    ] A9/N71 ABI data does not exist yet
+              SevenUP's maggie/homer/microphone/d2333/virtualmca/battery ABI profiles are transcribed from D10 (A10) drivers. Every class size, vtable slot and relocation must be re-derived from an A9 donor before any stage can run.
+  [BLOCKER    ] The 28-stage kernel chain is hash-locked to D10 inputs
+              profiles/kernel-stages.json pins raw SHA256 checkpoints produced from the D10 15.6 bootstrap, j71bap 16.1 target and d20ap 16.1 donor. None of those bytes exist on A9; the chain must be rebuilt from scratch and re-locked.
+  [BLOCKER    ] No iOS 16 DeviceTree exists for N71
+              The 15.8.8 DeviceTree.n71ap predates the 16.1 kernel's expected property set, and no Apple 16.x N71 DTB exists. A hybrid DTB (16.1 j71sap schema + N71 nodes) must be assembled and validated node by node.
+  [BLOCKER    ] SEP can only be the 15.8.x A9 SEP
+              SEP firmware is personalised per board and cannot be borrowed from iPad6,11. Running a 16.1 kernel against 15.8.x SEPOS reproduces SevenUP's partial-SEP state at best: no passcode, no reliable Touch ID unlock, no VPN local auth. Accept a device without a passcode.
+  [BLOCKER    ] The A10 bootstrap ticket is hard-coded
+              resources/sshrd/0x8010.shsh is an A10 AP ticket preset. An A9 run needs a 0x8000 preset captured from the target device; it cannot be generated offline.
+  [UNSUPPORTED] Cellular is expected to stay dead
+              iPhone 6s uses Qualcomm MDM9635M; iOS 16 ships no matching baseband firmware and the 16.x PCIe/baseband stack does not pair with 15.x firmware. Plan for a Wi-Fi-only device; do not promise calls or SMS.
+  [HIGH       ] Display/touch/backlight stack must be rewritten
+              iPad6,11 drives a 2048x1536 panel through a different PMU/backlight path. N71 needs its own panel timings, brightness curve, Multitouch controller firmware and 3D Touch handling (iOS 16 has no 3D Touch UI left).
+  [HIGH       ] Camera ISP and AVE are unproven on A9 under 16.1
+              SevenUP never got AVE video encoding working on A10. Treat still capture as the only realistic target and video recording as out of scope.
+  [HIGH       ] PMU/charger/battery binding for N71 is missing
+              The SN2400 battery transplant and Chestnut display PMU stages target D10 hardware. N71 uses a different PMU/charger topology; standby drain must be re-measured from zero.
+  [MEDIUM     ] iPad rootfs on a 4.7-inch 750x1334 panel
+              The iPad6,11 rootfs runs iPhone apps only after device-idiom and asset-catalog overrides; SpringBoard layout, safe areas and scale factor must be forced to iPhone class.
+
+Result: NOT ready. Device-changing commands stay blocked until every blocker above is cleared.

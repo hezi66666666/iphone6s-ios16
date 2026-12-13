@@ -1,9 +1,8 @@
 # iPhone 6s (N71AP) — iOS 16.7.16 tethered boot runbook
 
 This document records the **validated** tethered boot path for one iPhone 6s.
-It is separate from the SE-derived IPSW builder in this repository: the builder
-is a bring-up scaffold, while the chain below is the one that actually reached
-SpringBoard on hardware.
+It is the only installation route documented in this repository, and it is the
+chain that actually reached SpringBoard on hardware.
 
 ## Device profile
 
@@ -17,7 +16,7 @@ SpringBoard on hardware.
 | Installed OS | iOS 16.7.16 (`20H392`) |
 | Bootrom | checkm8, tethered |
 | SEP | 15.8.8 `n71` firmware (no signed 16.x SEP for this board) |
-| Passcode | none |
+| Passcode | none (do not set a passcode; Touch ID does not work) |
 | Activation | activated before the experiment |
 | Unique IDs | **ECID / UDID / serial intentionally omitted** |
 
@@ -118,23 +117,22 @@ use, prefer locking the screen over shutting down.
 
 ## Known limitations
 
+- Bluetooth, camera photos, compass, voice recording, Apple ID sign-in and App
+  Store work in this build. Video recording does not work.
+- Do not set a lock-screen passcode. Keep the phone without a passcode; Touch ID
+  does not work either.
 - SEP remains 15.8.8. Touch ID, Apple Pay, passcode-protected Data and other
   SEP-backed services are not expected to work reliably.
 - Do not use OTA updates, Erase All Content and Settings, DFU restore, or
   Finder restore. They will destroy the hybrid layout and may trigger
   Activation Lock.
-- Cellular data works in this build, but phone calls do not.
-- Audio playback works, but the microphone does not.
+- Cellular data works, but phone calls do not. The microphone works only for
+  Voice Memos; voice input and Siri do not work.
 - This is a research proof of concept, not a daily driver. Keep a backup and do
   not use it on a device you depend on.
 
-## Relationship to this repository
+## Scope
 
-The `iphone6s-ios16` builder in this repository is a source-level 6s port of
-the iPhone SE 1 iOS 16 builder. Its kernel stages are verified against real
-firmware, but its full restore has not been validated on hardware. The runbook
-above uses a different chain (yigitzra1n + a hybrid system image) and is the
-path that was actually tested on an N71AP phone.
-
+This repository documents the successful yigitzra1n + hybrid-image route only.
 The 6s Plus (`N66mAP`, TSMC A9) is a separate board and is not covered by this
 runbook. Do not apply N71 boot files to an N66mAP device.

@@ -1,0 +1,2494 @@
+#import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <limits.h>
+#include <mach-o/loader.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <zlib.h>
+
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+extern char **environ;
+
+#define GMR_SOCK_PATH "/var/run/yigitzra1n_gmr.sock"
+#define GMR_MAX_ARGS  256
+#define GMR_MAX_ENV   256
+#define GMR_MAX_FDS   64
+#define GMR_SCAN_FDS  512
+#define HELPER_PATH   "/Applications/yigitzra1n.app/yigitzra1n-helper"
+#define APP_EXEC_PATH "/Applications/yigitzra1n.app/yigitzra1n"
+
+#define MG_PLIST_PATH "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+#define MG_BACKUP_PATH "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist.yigitzra1n.orig"
+#define MANAGED_DIR "/var/Managed Preferences/mobile"
+#define SB_PLIST_PATH "/var/Managed Preferences/mobile/com.apple.springboard.plist"
+#define GP_PLIST_PATH "/var/Managed Preferences/mobile/.GlobalPreferences.plist"
+#define BB_PLIST_PATH "/var/Managed Preferences/mobile/com.apple.backboardd.plist"
+#define RES_PLIST_PATH "/var/Managed Preferences/mobile/com.apple.iokit.IOMobileGraphicsFamily.plist"
+#define OTA_PLIST_PATH "/var/Managed Preferences/mobile/com.apple.MobileAsset.plist"
+#define FOOTNOTE_PATH "/var/containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/SharedDeviceConfiguration.plist"
+#define SB_OVERRIDES_LIVE "/private/var/mobile/Library/SpringBoard/statusBarOverrides"
+#define SB_OVERRIDES_SHARE "/usr/local/share/yigitzra1n/statusBarOverrides"
+#define SB_OVERRIDES_DISABLED "/usr/local/share/yigitzra1n/.statusbar_disabled"
+#define YG_SB_PREFS_PATH "/var/mobile/Library/Preferences/com.yigitzra1n.sb.plist"
+#define BLS_MANAGED_PATH "/var/Managed Preferences/mobile/com.apple.BacklightServices.plist"
+#define BLS_MOBILE_PATH "/var/mobile/Library/Preferences/com.apple.BacklightServices.plist"
+#define YG_CLIENT_ID_PATH "/usr/local/share/yigitzra1n/client_id"
+#define YG_CLIENT_ID_CACHE "/var/mobile/Library/Preferences/.yigitzra1n_client_id"
+#define YG_SAVED_TWEAKS_PATH "/var/mobile/Library/Preferences/com.yigitzra1n.saved_tweaks.json"
+#define TM_N71M_PATH "/System/Library/ThermalMonitor/N71mAP-Info.plist"
+#define TM_N71_PATH "/System/Library/ThermalMonitor/N71AP-Info.plist"
+#define TM_N71M_BAK "/usr/local/share/backups/N71mAP-Info.plist.orig"
+#define TM_N71_BAK "/usr/local/share/backups/N71AP-Info.plist.orig"
+#define WP_COLLECTIONS_DIR "/Library/Wallpaper/Collections"
+#define WP_COLLECTIONS_PLIST "/Library/Wallpaper/Collections/Collections~iphone.plist"
+#define WP_COLLECTIONS_BACKUP "/usr/local/share/backups/Collections~iphone.plist.orig"
+#define STATUS_BAR_OVERRIDE_SIZE 3944
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, p + off, len - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static int send_str_vec(int sock, char *const vec[], uint32_t count) {
+    if (write_all(sock, &count, sizeof(count)) != 0) return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *s = vec[i] ? vec[i] : "";
+        uint32_t slen = (uint32_t)strlen(s);
+        if (write_all(sock, &slen, sizeof(slen)) != 0) return -1;
+        if (slen > 0 && write_all(sock, s, slen) != 0) return -1;
+    }
+    return 0;
+}
+
+static int escalate_via_gmr(int argc, char **argv) {
+    char *app_real = realpath(APP_EXEC_PATH, NULL);
+    if (!app_real) {
+        fprintf(stderr, "Error: yigitzra1n app path not found\n");
+        return 72;
+    }
+    char parent_path[PATH_MAX * 2];
+    memset(parent_path, 0, sizeof(parent_path));
+    if (proc_pidpath((int)getppid(), parent_path, (uint32_t)sizeof(parent_path)) <= 0 ||
+        strcmp(parent_path, app_real) != 0) {
+        free(app_real);
+        fprintf(stderr, "Error: permission denied (invalid caller)\n");
+        return 77;
+    }
+    free(app_real);
+
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) {
+        fprintf(stderr, "Error: socket failed\n");
+        return 71;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", GMR_SOCK_PATH);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sock);
+        fprintf(stderr, "Error: cannot connect to yigitzra1n_gmr daemon (%s)\n", strerror(errno));
+        return 71;
+    }
+
+    int pass_fds[GMR_MAX_FDS];
+    int32_t pass_nums[GMR_MAX_FDS];
+    uint32_t fd_count = 0;
+    for (int fd = 0; fd <= STDERR_FILENO; fd++) {
+        if (fd == sock) continue;
+        if (fcntl(fd, F_GETFD) == -1) continue;
+        pass_fds[fd_count] = fd;
+        pass_nums[fd_count] = (int32_t)fd;
+        fd_count++;
+    }
+
+    struct iovec iov = { .iov_base = &fd_count, .iov_len = sizeof(fd_count) };
+    union {
+        struct cmsghdr hdr;
+        char buf[CMSG_SPACE(sizeof(int) * GMR_MAX_FDS)];
+    } cmsg_u;
+    memset(&cmsg_u, 0, sizeof(cmsg_u));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (fd_count > 0) {
+        msg.msg_control = cmsg_u.buf;
+        msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * fd_count);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * fd_count);
+        memcpy(CMSG_DATA(cm), pass_fds, sizeof(int) * fd_count);
+    }
+
+    if (sendmsg(sock, &msg, 0) < 0) {
+        close(sock);
+        return 71;
+    }
+    if (fd_count > 0 && write_all(sock, pass_nums, sizeof(int32_t) * fd_count) != 0) {
+        close(sock);
+        return 71;
+    }
+
+    char **send_argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (!send_argv) {
+        close(sock);
+        return 71;
+    }
+    send_argv[0] = (char *)HELPER_PATH;
+    for (int i = 1; i < argc; i++) send_argv[i] = argv[i];
+    uint32_t send_argc = (uint32_t)argc;
+    if (send_argc > GMR_MAX_ARGS) send_argc = GMR_MAX_ARGS;
+    if (send_str_vec(sock, send_argv, send_argc) != 0) {
+        free(send_argv);
+        close(sock);
+        return 71;
+    }
+    free(send_argv);
+
+    uint32_t envc = 0;
+    if (environ) {
+        while (environ[envc] != NULL && envc < GMR_MAX_ENV) envc++;
+    }
+    if (send_str_vec(sock, environ, envc) != 0) {
+        close(sock);
+        return 71;
+    }
+
+    int32_t rc = 71;
+    if (read_all(sock, &rc, sizeof(rc)) != 0) rc = 71;
+    close(sock);
+    return (int)rc;
+}
+
+static void print_json(NSDictionary *obj) {
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    if (d) {
+        fwrite(d.bytes, 1, d.length, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+}
+
+static int run_tool(NSString *path, NSArray<NSString *> *args) {
+    if (access(path.UTF8String, X_OK) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        size_t n = args.count + 2;
+        char **av = calloc(n, sizeof(char *));
+        av[0] = (char *)path.UTF8String;
+        for (NSUInteger i = 0; i < args.count; i++) av[i + 1] = (char *)args[i].UTF8String;
+        av[args.count + 1] = NULL;
+        execv(path.UTF8String, av);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void ensure_rootfs_rw(void) {
+    if (access("/Applications", W_OK) != 0) {
+        run_tool(@"/sbin/mount", @[@"-u", @"-w", @"/"]);
+    }
+}
+
+static void chown_recursive(NSString *rootPath, uid_t uid, gid_t gid) {
+    char *paths[] = { (char *)rootPath.UTF8String, NULL };
+    FTS *ftsp = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!ftsp) return;
+    FTSENT *ent;
+    while ((ent = fts_read(ftsp)) != NULL) {
+        if (ent->fts_info == FTS_DP) continue;
+        lchown(ent->fts_path, uid, gid);
+    }
+    fts_close(ftsp);
+}
+
+static NSMutableDictionary *read_plist_dict(NSString *path) {
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d) return nil;
+    id obj = [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListMutableContainersAndLeaves format:NULL error:nil];
+    if ([obj isKindOfClass:[NSMutableDictionary class]]) return (NSMutableDictionary *)obj;
+    if ([obj isKindOfClass:[NSDictionary class]]) return [obj mutableCopy];
+    return nil;
+}
+
+static BOOL write_data_atomic_fsync(NSData *data, NSString *path, uid_t uid, gid_t gid, mode_t mode) {
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *tmp = [NSString stringWithFormat:@"%@.ygtmp.%d", path, (int)getpid()];
+    int fd = open(tmp.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) return NO;
+    BOOL ok = (write_all(fd, data.bytes, data.length) == 0);
+    if (ok) {
+        fsync(fd);
+        fchmod(fd, mode);
+        fchown(fd, uid, gid);
+    }
+    close(fd);
+    if (!ok) {
+        unlink(tmp.UTF8String);
+        return NO;
+    }
+    if (rename(tmp.UTF8String, path.UTF8String) != 0) {
+        unlink(tmp.UTF8String);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL write_plist_atomic(NSDictionary *dict, NSString *path, uid_t uid, gid_t gid, mode_t mode) {
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
+    if (!data) return NO;
+    return write_data_atomic_fsync(data, path, uid, gid, mode);
+}
+
+static BOOL ensure_mg_backup(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:@MG_BACKUP_PATH]) return YES;
+    if (![fm fileExistsAtPath:@MG_PLIST_PATH]) return NO;
+    NSData *orig = [NSData dataWithContentsOfFile:@MG_PLIST_PATH];
+    if (!orig || orig.length < 100) return NO;
+    if (![orig writeToFile:@MG_BACKUP_PATH options:NSDataWritingAtomic error:nil]) return NO;
+    chmod(MG_BACKUP_PATH, 0644);
+    chown(MG_BACKUP_PATH, 0, 0);
+    return YES;
+}
+
+static NSString *read_clean_client_id_file(NSString *path) {
+    NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!s) return nil;
+    s = [[s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (s.length < 8 || s.length > 64) return nil;
+    NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"];
+    if ([[s stringByTrimmingCharactersInSet:hex] length] != 0) return nil;
+    return s;
+}
+
+static NSString *derive_device_client_id(NSDictionary *mg) {
+    NSString *pinned = read_clean_client_id_file(@YG_CLIENT_ID_PATH);
+    if (pinned) return pinned;
+    NSString *cached = read_clean_client_id_file(@YG_CLIENT_ID_CACHE);
+    if (cached) return cached;
+
+    NSDictionary *ce = mg[@"CacheExtra"];
+    NSMutableString *seed = [NSMutableString string];
+    id imgId = ce[@"4qfpxrvLtWillIHpIsVgMA"];
+    id prodHash = ce[@"TZ/0j62wM3D0CuRt+Nc/Lw"];
+    id cacheUuid = mg[@"CacheUUID"];
+    if ([imgId isKindOfClass:[NSString class]]) [seed appendString:imgId];
+    if ([prodHash isKindOfClass:[NSData class]]) {
+        const uint8_t *b = [(NSData *)prodHash bytes];
+        for (NSUInteger i = 0; i < [(NSData *)prodHash length]; i++) [seed appendFormat:@"%02x", b[i]];
+    }
+    if (seed.length == 0 && [cacheUuid isKindOfClass:[NSString class]]) [seed appendString:cacheUuid];
+    if (seed.length == 0) [seed appendString:@"yigitzra1n-iphone6s-fallback"];
+
+    NSData *pwData = [seed dataUsingEncoding:NSUTF8StringEncoding];
+    const char *salt = "yigitzra1n:one-way-anon-client:v1";
+    uint8_t dk[32];
+    CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)pwData.bytes, pwData.length,
+                         (const uint8_t *)salt, strlen(salt),
+                         kCCPRFHmacAlgSHA256, 100000, dk, sizeof(dk));
+    NSMutableString *hex = [NSMutableString stringWithCapacity:16];
+    for (int i = 0; i < 8; i++) [hex appendFormat:@"%02x", dk[i]];
+    NSData *outData = [hex dataUsingEncoding:NSUTF8StringEncoding];
+    if (outData) write_data_atomic_fsync(outData, @YG_CLIENT_ID_CACHE, 501, 501, 0644);
+    return hex;
+}
+
+static NSString *find_posterboard_container(void) {
+    NSString *base = @"/var/mobile/Containers/Data/Application";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:base error:nil];
+    for (NSString *d in dirs) {
+        NSString *cand = [base stringByAppendingPathComponent:d];
+        NSString *prb = [cand stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:prb isDirectory:&isDir] && isDir) {
+            return cand;
+        }
+    }
+    return nil;
+}
+
+static BOOL check_pmu_active(void) {
+    return YES;
+}
+
+static BOOL read_thermal_throttling_disabled(void) {
+    NSDictionary *pl = read_plist_dict(@TM_N71M_PATH) ?: read_plist_dict(@TM_N71_PATH);
+    if (!pl) return NO;
+    NSDictionary *cpu = pl[@"cpuComponentControl"];
+    if ([cpu isKindOfClass:[NSDictionary class]] && [cpu[@"minReachableLoadIndex"] integerValue] >= 100) {
+        return YES;
+    }
+    return NO;
+}
+
+static void patch_thermal_plist_dict(NSMutableDictionary *pl) {
+    if ([pl[@"backlightComponentControl"] isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *bl = pl[@"backlightComponentControl"];
+        if ([bl[@"BacklightBrightness"] isKindOfClass:[NSMutableArray class]]) {
+            for (id item in (NSMutableArray *)bl[@"BacklightBrightness"]) {
+                if ([item isKindOfClass:[NSMutableDictionary class]]) {
+                    ((NSMutableDictionary *)item)[@"level"] = @100;
+                }
+            }
+        }
+    }
+    if ([pl[@"cpuComponentControl"] isKindOfClass:[NSMutableDictionary class]]) {
+        ((NSMutableDictionary *)pl[@"cpuComponentControl"])[@"minReachableLoadIndex"] = @100;
+    }
+    if ([pl[@"generalProductConfig"] isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *gpc = pl[@"generalProductConfig"];
+        gpc[@"canForceThermalLevels"] = @NO;
+        gpc[@"needsContextualClamp"] = @NO;
+    }
+    if ([pl[@"thermalMitigationLimits"] isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *tml = pl[@"thermalMitigationLimits"];
+        for (NSString *lvl in [tml allKeys]) {
+            if ([tml[lvl] isKindOfClass:[NSMutableDictionary class]]) {
+                NSMutableDictionary *d = tml[lvl];
+                for (NSString *k in [d allKeys]) {
+                    d[k] = [k isEqualToString:@"dtThermalLevel"] ? @100 : @101;
+                }
+            }
+        }
+    }
+    if ([pl[@"hotspots"] isKindOfClass:[NSMutableArray class]]) {
+        for (id hObj in (NSMutableArray *)pl[@"hotspots"]) {
+            if (![hObj isKindOfClass:[NSMutableDictionary class]]) continue;
+            NSMutableDictionary *h = (NSMutableDictionary *)hObj;
+            NSString *desc = [h[@"description"] isKindOfClass:[NSString class]] ? h[@"description"] : @"";
+            if ([desc isEqualToString:@"DieTempHS"]) {
+                h[@"target"] = @95;
+            } else {
+                h[@"target"] = @78;
+                if (h[@"ForcedThermalLevelTarget0"]) h[@"ForcedThermalLevelTarget0"] = @82;
+                if (h[@"ForcedThermalLevelTarget1"]) h[@"ForcedThermalLevelTarget1"] = @86;
+                if (h[@"ForcedThermalPressureLevelLightTarget"]) h[@"ForcedThermalPressureLevelLightTarget"] = @78;
+                if (h[@"THERMAL_TRAP_LOAD"]) h[@"THERMAL_TRAP_LOAD"] = @88;
+                if (h[@"THERMAL_TRAP_SLEEP"]) h[@"THERMAL_TRAP_SLEEP"] = @92;
+            }
+        }
+    }
+    if ([pl[@"DecisionTreeTable"] isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *dtt = pl[@"DecisionTreeTable"];
+        NSArray<NSString *> *keys = @[@"dtCPU", @"dtGPU", @"dtBacklight", @"dtCharger", @"dtRadio"];
+        for (NSString *tname in [dtt allKeys]) {
+            if (![dtt[tname] isKindOfClass:[NSMutableDictionary class]]) continue;
+            NSMutableDictionary *tbl = dtt[tname];
+            for (NSString *key in keys) {
+                id val = tbl[key];
+                if ([val isKindOfClass:[NSMutableArray class]]) {
+                    NSMutableArray *arr = (NSMutableArray *)val;
+                    for (NSUInteger i = 0; i < arr.count; i++) arr[i] = @101;
+                } else if ([val isKindOfClass:[NSMutableDictionary class]]) {
+                    NSMutableDictionary *vd = (NSMutableDictionary *)val;
+                    if ([vd[@"maxLIs"] isKindOfClass:[NSMutableArray class]]) {
+                        NSMutableArray *arr = (NSMutableArray *)vd[@"maxLIs"];
+                        for (NSUInteger i = 0; i < arr.count; i++) arr[i] = @101;
+                    }
+                }
+            }
+            if ([tbl[@"dtThermalLevel"] isKindOfClass:[NSMutableDictionary class]]) {
+                NSMutableDictionary *tl = tbl[@"dtThermalLevel"];
+                if ([tl[@"maxLIs"] isKindOfClass:[NSMutableArray class]]) {
+                    NSMutableArray *arr = (NSMutableArray *)tl[@"maxLIs"];
+                    for (NSUInteger i = 0; i < arr.count; i++) arr[i] = @100;
+                }
+            }
+        }
+    }
+}
+
+static void apply_thermal_throttling(BOOL disable) {
+    if (read_thermal_throttling_disabled() == disable) return;
+    ensure_rootfs_rw();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:@"/usr/local/share/backups" withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSArray<NSArray<NSString *> *> *pairs = @[
+        @[@TM_N71M_PATH, @TM_N71M_BAK],
+        @[@TM_N71_PATH, @TM_N71_BAK]
+    ];
+    BOOL changed = NO;
+    for (NSArray<NSString *> *pair in pairs) {
+        NSString *live = pair[0];
+        NSString *bak = pair[1];
+        if (![fm fileExistsAtPath:live]) continue;
+        if (![fm fileExistsAtPath:bak]) {
+            NSData *orig = [NSData dataWithContentsOfFile:live];
+            if (orig && orig.length > 100) {
+                write_data_atomic_fsync(orig, bak, 0, 0, 0644);
+            }
+        }
+        if (disable) {
+            NSMutableDictionary *pl = read_plist_dict([fm fileExistsAtPath:bak] ? bak : live);
+            if (pl) {
+                patch_thermal_plist_dict(pl);
+                if (write_plist_atomic(pl, live, 0, 0, 0644)) changed = YES;
+            }
+        } else if ([fm fileExistsAtPath:bak]) {
+            NSData *orig = [NSData dataWithContentsOfFile:bak];
+            if (orig && orig.length > 100) {
+                if (write_data_atomic_fsync(orig, live, 0, 0, 0644)) changed = YES;
+            }
+        }
+    }
+    if (changed) {
+        run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"thermalmonitord"]);
+    }
+}
+
+static uint64_t folder_size_bytes(NSString *path) {
+    uint64_t total = 0;
+    char *paths[] = { (char *)path.UTF8String, NULL };
+    FTS *ftsp = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!ftsp) return 0;
+    FTSENT *ent;
+    while ((ent = fts_read(ftsp)) != NULL) {
+        if (ent->fts_info == FTS_D && ent->fts_namelen > 6 && strcmp(ent->fts_name + ent->fts_namelen - 6, ".lproj") == 0) {
+            fts_set(ftsp, ent, FTS_SKIP);
+            continue;
+        }
+        if (ent->fts_info == FTS_F && ent->fts_statp) total += (uint64_t)ent->fts_statp->st_size;
+    }
+    fts_close(ftsp);
+    return total;
+}
+
+static NSDictionary *read_posterboard_status(void) {
+    NSString *container = find_posterboard_container();
+    if (!container) {
+        return @{@"found": @NO, @"path": @"", @"collections_count": @0, @"photos_count": @0, @"mercury_count": @0, @"gallery_cache_files": @0, @"installed_descriptors": @[]};
+    }
+    NSString *base59 = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore/59"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *descs = [NSMutableArray array];
+    NSMutableSet<NSString *> *ygIds = [NSMutableSet set];
+
+    NSArray<NSString *> *sysItems = [[fm contentsOfDirectoryAtPath:@WP_COLLECTIONS_DIR error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *it in sysItems) {
+        if (![it hasPrefix:@"yg_"] || ![it hasSuffix:@".wallpaperCollection"]) continue;
+        NSString *full = [@WP_COLLECTIONS_DIR stringByAppendingPathComponent:it];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir] || !isDir) continue;
+        NSDictionary *wc = read_plist_dict([full stringByAppendingPathComponent:@"WallpaperCollection.plist"]);
+        NSString *idPart = [[it substringFromIndex:3] stringByDeletingPathExtension];
+        [ygIds addObject:idPart];
+        NSArray *ord = [wc[@"order"] isKindOfClass:[NSArray class]] ? wc[@"order"] : @[];
+        for (id oid in ord) {
+            [ygIds addObject:[NSString stringWithFormat:@"%@", oid]];
+        }
+        NSString *wpName = [wc[@"name"] isKindOfClass:[NSString class]] ? wc[@"name"] : @"";
+        NSString *label;
+        if (wpName.length > 0 && ord.count > 1) {
+            label = [NSString stringWithFormat:@"yg_%@ (%@ · %lu)", idPart, wpName, (unsigned long)ord.count];
+        } else if (wpName.length > 0) {
+            label = [NSString stringWithFormat:@"yg_%@ (%@)", idPart, wpName];
+        } else {
+            label = [NSString stringWithFormat:@"yg_%@", idPart];
+        }
+        uint64_t sz = folder_size_bytes(full);
+        [descs addObject:@{
+            @"ext": @"com.apple.WallpaperKit.CollectionsPoster",
+            @"uuid": label,
+            @"size_kb": @((unsigned long long)((sz + 1023) / 1024))
+        }];
+    }
+
+    NSArray<NSString *> *exts = @[
+        @"com.apple.WallpaperKit.CollectionsPoster",
+        @"com.apple.PhotosUIPrivate.PhotosPosterProvider",
+        @"com.apple.MercuryPoster"
+    ];
+    NSInteger counts[3] = {0, 0, 0};
+    for (NSUInteger idx = 0; idx < exts.count; idx++) {
+        NSString *ext = exts[idx];
+        NSString *ddir = [[base59 stringByAppendingPathComponent:@"Extensions"] stringByAppendingPathComponent:[ext stringByAppendingPathComponent:@"descriptors"]];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:ddir error:nil];
+        for (NSString *it in items) {
+            if ([it hasPrefix:@"."]) continue;
+            NSString *full = [ddir stringByAppendingPathComponent:it];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:full isDirectory:&isDir] || !isDir) continue;
+            counts[idx]++;
+            if (idx == 0) {
+                NSString *did = [[NSString stringWithContentsOfFile:[full stringByAppendingPathComponent:@"com.apple.posterkit.provider.descriptor.identifier"] encoding:NSUTF8StringEncoding error:nil]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (did.length > 0 && [ygIds containsObject:did]) continue;
+            }
+            uint64_t sz = folder_size_bytes(full);
+            [descs addObject:@{
+                @"ext": ext,
+                @"uuid": it,
+                @"size_kb": @((unsigned long long)((sz + 1023) / 1024))
+            }];
+        }
+    }
+    NSString *gdir = [base59 stringByAppendingPathComponent:@"GalleryCache"];
+    NSArray<NSString *> *gitems = [fm contentsOfDirectoryAtPath:gdir error:nil];
+    return @{
+        @"found": @YES,
+        @"path": base59,
+        @"collections_count": @(counts[0]),
+        @"photos_count": @(counts[1]),
+        @"mercury_count": @(counts[2]),
+        @"gallery_cache_files": @(gitems.count),
+        @"installed_descriptors": descs
+    };
+}
+
+static NSDictionary *read_installed_patches(void) {
+    NSData *d = [NSData dataWithContentsOfFile:@"/usr/local/share/yigitzra1n/patches.json"];
+    if (!d) return @{};
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return @{};
+    NSDictionary *patches = obj[@"patches"];
+    if (![patches isKindOfClass:[NSDictionary class]]) return @{};
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *k in patches) {
+        id v = patches[k];
+        if ([v isKindOfClass:[NSDictionary class]] && [v[@"version"] isKindOfClass:[NSString class]]) {
+            out[k] = v[@"version"];
+        } else if ([v isKindOfClass:[NSString class]]) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+static int cmd_status(void) {
+    NSDictionary *mg = read_plist_dict(@MG_PLIST_PATH) ?: @{};
+    NSDictionary *origMg = read_plist_dict(@MG_BACKUP_PATH) ?: mg;
+    NSDictionary *ce = mg[@"CacheExtra"] ?: @{};
+    NSDictionary *origCe = origMg[@"CacheExtra"] ?: @{};
+    NSDictionary *art = ce[@"oPeik/9e8lQWMszEjbPzng"] ?: @{};
+    NSDictionary *origArt = origCe[@"oPeik/9e8lQWMszEjbPzng"] ?: @{};
+
+    NSInteger subType = [art[@"ArtworkDeviceSubType"] integerValue];
+    NSInteger diSubtype = (subType == 2556 || subType == 2796) ? subType : 0;
+
+    NSDictionary *sbP = read_plist_dict(@SB_PLIST_PATH) ?: @{};
+    NSDictionary *gpP = read_plist_dict(@GP_PLIST_PATH) ?: @{};
+    NSDictionary *bbP = read_plist_dict(@BB_PLIST_PATH) ?: @{};
+    NSDictionary *otaP = read_plist_dict(@OTA_PLIST_PATH);
+    NSDictionary *fnP = read_plist_dict(@FOOTNOTE_PATH) ?: @{};
+    NSDictionary *ygSbP = read_plist_dict(@YG_SB_PREFS_PATH) ?: @{};
+
+    NSArray *fam = [ce[@"9MZ5AdH43csAUajl/dU+IQ"] isKindOfClass:[NSArray class]] ? ce[@"9MZ5AdH43csAUajl/dU+IQ"] : @[];
+    BOOL ipadApps = [fam containsObject:@2];
+
+    BOOL disableShutter = ([ce[@"h63QSdBCiT/z0WU6rdQv6Q"] isEqual:@"US"] &&
+                           [ce[@"zHeENZu+wbg7PUprwNwBWg"] isEqual:@"LL/A"] &&
+                           ![origCe[@"h63QSdBCiT/z0WU6rdQv6Q"] isEqual:@"US"]);
+
+    BOOL disableOta = (otaP && [otaP[@"MobileAssetSUAllowOSVersionChange"] isEqual:@NO]);
+    BOOL diActive = (diSubtype == 2556 || diSubtype == 2796);
+    NSString *sbStyle = (diActive && [ygSbP[@"status_bar_style"] isKindOfClass:[NSString class]]) ? ygSbP[@"status_bar_style"] : @"";
+    if (![sbStyle isEqualToString:@"dynamic_split"]) sbStyle = @"";
+
+    NSDictionary *tweaks = @{
+        @"dynamic_island_subtype": @(diSubtype),
+        @"di_in_screenshots": @([sbP[@"SBAlwaysShowSystemApertureInSnapshots"] boolValue]),
+        @"fix_di_corners": (diActive && [ygSbP[@"fix_di_corners"] boolValue]) ? @YES : @NO,
+        @"compact_di": (diActive && [ygSbP[@"compact_di"] boolValue]) ? @YES : @NO,
+        @"home_safe_area": (diActive && [ygSbP[@"home_safe_area"] boolValue]) ? @YES : @NO,
+        @"status_bar_style": sbStyle,
+        @"tap_to_wake": @([ce[@"yZf3GTRMGTuwSV/lD7Cagw"] boolValue]),
+        @"always_on_display": @([ce[@"j8/Omm6s1lsmTDFsXjsBfA"] boolValue]),
+        @"stage_manager": @([ce[@"qeaj75wk3HF4DwQ8qbIi7g"] boolValue]),
+        @"ipad_apps": @(ipadApps),
+        @"disable_shutter": @(disableShutter),
+        @"model_name": art[@"ArtworkDeviceProductDescription"] ?: @"iPhone 6s",
+        @"orig_model_name": origArt[@"ArtworkDeviceProductDescription"] ?: @"iPhone 6s",
+        @"lockscreen_footnote": fnP[@"LockScreenFootnote"] ?: @"",
+        @"dont_lock_after_respring": @([sbP[@"SBDontLockAfterCrash"] boolValue]),
+        @"dont_dim_on_ac": @([sbP[@"SBDontDimOrLockOnAC"] boolValue]),
+        @"hide_low_power_alerts": @([sbP[@"SBHideLowPowerAlerts"] boolValue]),
+        @"never_breadcrumb": @([sbP[@"SBNeverBreadcrumb"] boolValue]),
+        @"show_build_number": @([gpP[@"UIStatusBarShowBuildVersion"] boolValue]),
+        @"disable_seconds_hand": @([gpP[@"SBDisableClockIconSecondsHand"] boolValue]),
+        @"metal_hud": @([gpP[@"MetalForceHudEnabled"] boolValue]),
+        @"visualize_touches": @([bbP[@"BKDigitizerVisualizeTouches"] boolValue]),
+        @"hide_respring_logo": @([bbP[@"BKHideAppleLogoOnLaunch"] boolValue]),
+        @"disable_ota": @(disableOta),
+        @"disable_thermal_throttling": @(read_thermal_throttling_disabled())
+    };
+
+    NSDictionary *res = @{
+        @"ok": @YES,
+        @"root_ok": (geteuid() == 0) ? @YES : @NO,
+        @"board": ce[@"oYicEKzVTz4/CxxE05pEgQ"] ?: @"N71mAP",
+        @"product_type": ce[@"0+nc/Udy4WNG8S+Q7a/s1A"] ?: @"iPhone8,1",
+        @"ios_version": ce[@"qNNddlUK+B/YlooNoymwgA"] ?: @"16.7.16",
+        @"build_version": ce[@"mZfUC7qo4pURNhyMHZ62RQ"] ?: @"20H392",
+        @"pmu_active": @(check_pmu_active()),
+        @"has_gestalt_backup": @([[NSFileManager defaultManager] fileExistsAtPath:@MG_BACKUP_PATH]),
+        @"device_client_id": derive_device_client_id(origMg),
+        @"tweaks": tweaks,
+        @"posterboard": read_posterboard_status(),
+        @"installed_patches": read_installed_patches()
+    };
+    print_json(res);
+    return 0;
+}
+
+static void set_or_remove_bool(NSMutableDictionary *d, NSString *k, BOOL val) {
+    if (val) d[k] = @YES;
+    else [d removeObjectForKey:k];
+}
+
+static BOOL apply_tweaks_dict(NSDictionary *cfg, BOOL saveState, NSString **errOut) {
+    if (!ensure_mg_backup()) {
+        if (errOut) *errOut = @"Failed to create MobileGestalt backup";
+        return NO;
+    }
+
+    NSMutableDictionary *mg = read_plist_dict(@MG_PLIST_PATH);
+    NSDictionary *origMg = read_plist_dict(@MG_BACKUP_PATH);
+    if (!mg || !origMg) {
+        if (errOut) *errOut = @"Cannot load MobileGestalt.plist";
+        return NO;
+    }
+
+    NSMutableDictionary *ce = [mg[@"CacheExtra"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSDictionary *origCe = origMg[@"CacheExtra"] ?: @{};
+    NSMutableDictionary *art = [ce[@"oPeik/9e8lQWMszEjbPzng"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSDictionary *origArt = origCe[@"oPeik/9e8lQWMszEjbPzng"] ?: @{};
+
+    NSInteger diSubtype = [cfg[@"dynamic_island_subtype"] integerValue];
+    BOOL diActive = (diSubtype == 2556 || diSubtype == 2796);
+    if (diActive) {
+        art[@"ArtworkDeviceSubType"] = @(diSubtype);
+    } else {
+        if (origArt[@"ArtworkDeviceSubType"]) art[@"ArtworkDeviceSubType"] = origArt[@"ArtworkDeviceSubType"];
+        else art[@"ArtworkDeviceSubType"] = @569;
+    }
+    [ce removeObjectForKey:@"YlEtTtHlNesRBMal1CqRaA"];
+
+    NSString *modelName = [cfg[@"model_name"] isKindOfClass:[NSString class]] ? [cfg[@"model_name"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+    if (modelName.length > 0) {
+        art[@"ArtworkDeviceProductDescription"] = modelName;
+    } else if (origArt[@"ArtworkDeviceProductDescription"]) {
+        art[@"ArtworkDeviceProductDescription"] = origArt[@"ArtworkDeviceProductDescription"];
+    }
+    ce[@"oPeik/9e8lQWMszEjbPzng"] = art;
+
+    if ([cfg[@"tap_to_wake"] boolValue]) {
+        ce[@"yZf3GTRMGTuwSV/lD7Cagw"] = @1;
+    } else {
+        if (origCe[@"yZf3GTRMGTuwSV/lD7Cagw"]) ce[@"yZf3GTRMGTuwSV/lD7Cagw"] = origCe[@"yZf3GTRMGTuwSV/lD7Cagw"];
+        else [ce removeObjectForKey:@"yZf3GTRMGTuwSV/lD7Cagw"];
+    }
+
+    BOOL aodOn = [cfg[@"always_on_display"] boolValue];
+    if (aodOn) {
+        ce[@"j8/Omm6s1lsmTDFsXjsBfA"] = @1;
+    } else {
+        if (origCe[@"j8/Omm6s1lsmTDFsXjsBfA"]) ce[@"j8/Omm6s1lsmTDFsXjsBfA"] = origCe[@"j8/Omm6s1lsmTDFsXjsBfA"];
+        else [ce removeObjectForKey:@"j8/Omm6s1lsmTDFsXjsBfA"];
+    }
+    [ce removeObjectForKey:@"2OOJf1VhaM7NxfRok3HbWQ"];
+    [ce removeObjectForKey:@"ykpu7qyhqFweVMKtxNylWA"];
+
+    if ([cfg[@"stage_manager"] boolValue]) {
+        ce[@"qeaj75wk3HF4DwQ8qbIi7g"] = @1;
+    } else {
+        if (origCe[@"qeaj75wk3HF4DwQ8qbIi7g"]) ce[@"qeaj75wk3HF4DwQ8qbIi7g"] = origCe[@"qeaj75wk3HF4DwQ8qbIi7g"];
+        else [ce removeObjectForKey:@"qeaj75wk3HF4DwQ8qbIi7g"];
+    }
+
+    if ([cfg[@"ipad_apps"] boolValue]) {
+        ce[@"9MZ5AdH43csAUajl/dU+IQ"] = @[@1, @2];
+    } else {
+        if (origCe[@"9MZ5AdH43csAUajl/dU+IQ"]) ce[@"9MZ5AdH43csAUajl/dU+IQ"] = origCe[@"9MZ5AdH43csAUajl/dU+IQ"];
+        else ce[@"9MZ5AdH43csAUajl/dU+IQ"] = @[@1];
+    }
+
+    if ([cfg[@"disable_shutter"] boolValue]) {
+        ce[@"h63QSdBCiT/z0WU6rdQv6Q"] = @"US";
+        ce[@"zHeENZu+wbg7PUprwNwBWg"] = @"LL/A";
+    } else {
+        if (origCe[@"h63QSdBCiT/z0WU6rdQv6Q"]) ce[@"h63QSdBCiT/z0WU6rdQv6Q"] = origCe[@"h63QSdBCiT/z0WU6rdQv6Q"];
+        if (origCe[@"zHeENZu+wbg7PUprwNwBWg"]) ce[@"zHeENZu+wbg7PUprwNwBWg"] = origCe[@"zHeENZu+wbg7PUprwNwBWg"];
+    }
+
+    mg[@"CacheExtra"] = ce;
+    if (!write_plist_atomic(mg, @MG_PLIST_PATH, 501, 0, 0644)) {
+        if (errOut) *errOut = @"Failed to write MobileGestalt.plist";
+        return NO;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:@RES_PLIST_PATH error:nil];
+    [fm removeItemAtPath:@"/var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist" error:nil];
+
+    BOOL fixDiCorners = diActive && [cfg[@"fix_di_corners"] boolValue];
+    BOOL compactDi = diActive && [cfg[@"compact_di"] boolValue];
+    BOOL homeSafeArea = diActive && [cfg[@"home_safe_area"] boolValue];
+    NSString *sbStyle = (diActive && [cfg[@"status_bar_style"] isKindOfClass:[NSString class]]) ? cfg[@"status_bar_style"] : @"";
+    if (![sbStyle isEqualToString:@"dynamic_split"]) sbStyle = @"";
+    if (fixDiCorners || compactDi || homeSafeArea || sbStyle.length > 0 || aodOn) {
+        write_plist_atomic(@{
+            @"dynamic_island_enabled": diActive ? @YES : @NO,
+            @"fix_di_corners": fixDiCorners ? @YES : @NO,
+            @"compact_di": compactDi ? @YES : @NO,
+            @"home_safe_area": homeSafeArea ? @YES : @NO,
+            @"status_bar_style": sbStyle,
+            @"aod_lcd_fix": aodOn ? @YES : @NO
+        }, @YG_SB_PREFS_PATH, 501, 501, 0644);
+    } else {
+        [fm removeItemAtPath:@YG_SB_PREFS_PATH error:nil];
+    }
+
+    if (aodOn) {
+        NSDictionary *bls = @{
+            @"disableFlipbook": @YES,
+            @"backlightWatchdogsDisabled": @YES
+        };
+        write_plist_atomic(bls, @BLS_MANAGED_PATH, 501, 501, 0644);
+        write_plist_atomic(bls, @BLS_MOBILE_PATH, 501, 501, 0644);
+    } else {
+        [fm removeItemAtPath:@BLS_MANAGED_PATH error:nil];
+        [fm removeItemAtPath:@BLS_MOBILE_PATH error:nil];
+    }
+
+    NSMutableDictionary *sbP = read_plist_dict(@SB_PLIST_PATH) ?: [NSMutableDictionary dictionary];
+    set_or_remove_bool(sbP, @"SBAlwaysShowSystemApertureInSnapshots", diActive && [cfg[@"di_in_screenshots"] boolValue]);
+    set_or_remove_bool(sbP, @"SBDontLockAfterCrash", [cfg[@"dont_lock_after_respring"] boolValue]);
+    set_or_remove_bool(sbP, @"SBDontDimOrLockOnAC", [cfg[@"dont_dim_on_ac"] boolValue]);
+    set_or_remove_bool(sbP, @"SBHideLowPowerAlerts", [cfg[@"hide_low_power_alerts"] boolValue]);
+    set_or_remove_bool(sbP, @"SBNeverBreadcrumb", [cfg[@"never_breadcrumb"] boolValue]);
+    if (sbP.count > 0) write_plist_atomic(sbP, @SB_PLIST_PATH, 501, 501, 0644);
+    else [fm removeItemAtPath:@SB_PLIST_PATH error:nil];
+
+    NSMutableDictionary *gpP = read_plist_dict(@GP_PLIST_PATH) ?: [NSMutableDictionary dictionary];
+    set_or_remove_bool(gpP, @"UIStatusBarShowBuildVersion", [cfg[@"show_build_number"] boolValue]);
+    set_or_remove_bool(gpP, @"SBDisableClockIconSecondsHand", [cfg[@"disable_seconds_hand"] boolValue]);
+    set_or_remove_bool(gpP, @"MetalForceHudEnabled", [cfg[@"metal_hud"] boolValue]);
+    write_plist_atomic(gpP, @GP_PLIST_PATH, 501, 501, 0644);
+
+    NSMutableDictionary *bbP = read_plist_dict(@BB_PLIST_PATH) ?: [NSMutableDictionary dictionary];
+    set_or_remove_bool(bbP, @"BKDigitizerVisualizeTouches", [cfg[@"visualize_touches"] boolValue]);
+    set_or_remove_bool(bbP, @"BKHideAppleLogoOnLaunch", [cfg[@"hide_respring_logo"] boolValue]);
+    if (bbP.count > 0) write_plist_atomic(bbP, @BB_PLIST_PATH, 501, 501, 0644);
+    else [fm removeItemAtPath:@BB_PLIST_PATH error:nil];
+
+    if ([cfg[@"disable_ota"] boolValue]) {
+        NSDictionary *ota = @{
+            @"MobileAssetServerURL-com.apple.MobileAsset.MobileSoftwareUpdate.UpdateBrain": @"https://mesu.apple.com/assets/tvOS16DeveloperSeed",
+            @"MobileAssetSUAllowOSVersionChange": @NO,
+            @"MobileAssetSUAllowSameVersionFullReplacement": @NO,
+            @"MobileAssetServerURL-com.apple.MobileAsset.RecoveryOSUpdate": @"https://mesu.apple.com/assets/tvOS16DeveloperSeed",
+            @"MobileAssetServerURL-com.apple.MobileAsset.RecoveryOSUpdateBrain": @"https://mesu.apple.com/assets/tvOS16DeveloperSeed",
+            @"MobileAssetServerURL-com.apple.MobileAsset.SoftwareUpdate": @"https://mesu.apple.com/assets/tvOS16DeveloperSeed",
+            @"MobileAssetAssetAudience": @"65254ac3-f331-4c19-8559-cbe22f5bc1a6"
+        };
+        write_plist_atomic(ota, @OTA_PLIST_PATH, 501, 501, 0644);
+    } else {
+        [fm removeItemAtPath:@OTA_PLIST_PATH error:nil];
+    }
+
+    NSString *footnote = [cfg[@"lockscreen_footnote"] isKindOfClass:[NSString class]] ? cfg[@"lockscreen_footnote"] : @"";
+    NSMutableDictionary *fnP = read_plist_dict(@FOOTNOTE_PATH) ?: [NSMutableDictionary dictionary];
+    if (footnote.length > 0) {
+        fnP[@"LockScreenFootnote"] = footnote;
+        write_plist_atomic(fnP, @FOOTNOTE_PATH, 501, 501, 0644);
+    } else if (fnP[@"LockScreenFootnote"]) {
+        [fnP removeObjectForKey:@"LockScreenFootnote"];
+        write_plist_atomic(fnP, @FOOTNOTE_PATH, 501, 501, 0644);
+    }
+
+    if (cfg[@"disable_thermal_throttling"] != nil) {
+        apply_thermal_throttling([cfg[@"disable_thermal_throttling"] boolValue]);
+    }
+
+    if (saveState) {
+        NSData *savedData = [NSJSONSerialization dataWithJSONObject:cfg options:0 error:nil];
+        if (savedData) {
+            write_data_atomic_fsync(savedData, @YG_SAVED_TWEAKS_PATH, 501, 501, 0644);
+        }
+    }
+    return YES;
+}
+
+static int cmd_apply(NSString *jsonPath) {
+    NSData *raw = [NSData dataWithContentsOfFile:jsonPath];
+    if (!raw) {
+        print_json(@{@"ok": @NO, @"error": @"Cannot read tweaks JSON"});
+        return 1;
+    }
+    NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![cfg isKindOfClass:[NSDictionary class]]) {
+        print_json(@{@"ok": @NO, @"error": @"Invalid tweaks JSON"});
+        return 1;
+    }
+    NSString *err = nil;
+    if (!apply_tweaks_dict(cfg, YES, &err)) {
+        print_json(@{@"ok": @NO, @"error": err ?: @"Apply failed"});
+        return 1;
+    }
+    print_json(@{@"ok": @YES});
+    return 0;
+}
+
+static int cmd_boot_reapply(void) {
+    NSData *raw = [NSData dataWithContentsOfFile:@YG_SAVED_TWEAKS_PATH];
+    if (!raw) {
+        print_json(@{@"ok": @YES, @"reapplied": @NO});
+        return 0;
+    }
+    NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![cfg isKindOfClass:[NSDictionary class]]) {
+        print_json(@{@"ok": @YES, @"reapplied": @NO});
+        return 0;
+    }
+
+    NSDictionary *mg = read_plist_dict(@MG_PLIST_PATH) ?: @{};
+    NSDictionary *ce = mg[@"CacheExtra"] ?: @{};
+    NSDictionary *art = ce[@"oPeik/9e8lQWMszEjbPzng"] ?: @{};
+
+    NSInteger wantDi = [cfg[@"dynamic_island_subtype"] integerValue];
+    if (wantDi != 2556 && wantDi != 2796) wantDi = 0;
+    NSInteger curSub = [art[@"ArtworkDeviceSubType"] integerValue];
+    NSInteger curDi = (curSub == 2556 || curSub == 2796) ? curSub : 0;
+
+    BOOL wantAod = [cfg[@"always_on_display"] boolValue];
+    BOOL curAod = [ce[@"j8/Omm6s1lsmTDFsXjsBfA"] boolValue];
+    BOOL wantTtw = [cfg[@"tap_to_wake"] boolValue];
+    BOOL curTtw = [ce[@"yZf3GTRMGTuwSV/lD7Cagw"] boolValue];
+    BOOL wantSm = [cfg[@"stage_manager"] boolValue];
+    BOOL curSm = [ce[@"qeaj75wk3HF4DwQ8qbIi7g"] boolValue];
+    BOOL wantIpad = [cfg[@"ipad_apps"] boolValue];
+    NSArray *fam = [ce[@"9MZ5AdH43csAUajl/dU+IQ"] isKindOfClass:[NSArray class]] ? ce[@"9MZ5AdH43csAUajl/dU+IQ"] : @[];
+    BOOL curIpad = [fam containsObject:@2];
+
+    BOOL blsOk = !wantAod || [[NSFileManager defaultManager] fileExistsAtPath:@BLS_MANAGED_PATH];
+    if (wantDi == curDi && wantAod == curAod && wantTtw == curTtw && wantSm == curSm && wantIpad == curIpad && blsOk) {
+        print_json(@{@"ok": @YES, @"reapplied": @NO});
+        return 0;
+    }
+
+    NSString *err = nil;
+    if (!apply_tweaks_dict(cfg, NO, &err)) {
+        print_json(@{@"ok": @NO, @"error": err ?: @"Boot reapply failed"});
+        return 1;
+    }
+    run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"cfprefsd"]);
+    if (access("/var/jb/usr/bin/sbreload", X_OK) == 0) {
+        run_tool(@"/var/jb/usr/bin/sbreload", @[]);
+    }
+    print_json(@{@"ok": @YES, @"reapplied": @YES});
+    return 0;
+}
+
+static int cmd_reset_all(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:@MG_BACKUP_PATH]) {
+        NSData *orig = [NSData dataWithContentsOfFile:@MG_BACKUP_PATH];
+        if (orig && orig.length > 100) {
+            write_data_atomic_fsync(orig, @MG_PLIST_PATH, 501, 0, 0644);
+        }
+    }
+    [fm removeItemAtPath:@RES_PLIST_PATH error:nil];
+    [fm removeItemAtPath:@"/var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist" error:nil];
+    [fm removeItemAtPath:@YG_SB_PREFS_PATH error:nil];
+    [fm removeItemAtPath:@YG_SAVED_TWEAKS_PATH error:nil];
+    [fm removeItemAtPath:@BLS_MANAGED_PATH error:nil];
+    [fm removeItemAtPath:@BLS_MOBILE_PATH error:nil];
+    [fm removeItemAtPath:@SB_PLIST_PATH error:nil];
+    [fm removeItemAtPath:@BB_PLIST_PATH error:nil];
+    [fm removeItemAtPath:@OTA_PLIST_PATH error:nil];
+    apply_thermal_throttling(NO);
+
+    NSMutableDictionary *gpP = read_plist_dict(@GP_PLIST_PATH);
+    if (gpP) {
+        [gpP removeObjectForKey:@"UIStatusBarShowBuildVersion"];
+        [gpP removeObjectForKey:@"SBDisableClockIconSecondsHand"];
+        [gpP removeObjectForKey:@"MetalForceHudEnabled"];
+        write_plist_atomic(gpP, @GP_PLIST_PATH, 501, 501, 0644);
+    }
+    NSMutableDictionary *fnP = read_plist_dict(@FOOTNOTE_PATH);
+    if (fnP && fnP[@"LockScreenFootnote"]) {
+        [fnP removeObjectForKey:@"LockScreenFootnote"];
+        write_plist_atomic(fnP, @FOOTNOTE_PATH, 501, 501, 0644);
+    }
+    print_json(@{@"ok": @YES});
+    return 0;
+}
+
+static uint16_t rd16(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static BOOL is_safe_zip_relpath(NSString *rel) {
+    if (!rel || rel.length == 0) return NO;
+    if ([rel hasPrefix:@"/"] || [rel hasPrefix:@"\\"]) return NO;
+    NSArray<NSString *> *parts = [rel pathComponents];
+    for (NSString *c in parts) {
+        if ([c isEqualToString:@".."]) return NO;
+    }
+    return YES;
+}
+
+static BOOL extract_zip_to_dir(NSString *zipPath, NSString *outDir, NSString **errOut) {
+    NSData *zdata = [NSData dataWithContentsOfFile:zipPath];
+    if (!zdata || zdata.length < 22) {
+        if (errOut) *errOut = @"Archive is empty or too small";
+        return NO;
+    }
+    const uint8_t *b = (const uint8_t *)zdata.bytes;
+    size_t len = zdata.length;
+
+    size_t maxBack = MIN(len, (size_t)65557);
+    ssize_t eocd = -1;
+    for (size_t pos = len - 22; ; pos--) {
+        if (rd32(b + pos) == 0x06054b50u) {
+            eocd = (ssize_t)pos;
+            break;
+        }
+        if (pos == len - maxBack || pos == 0) break;
+    }
+    if (eocd < 0) {
+        if (errOut) *errOut = @"Not a valid ZIP/tendies archive";
+        return NO;
+    }
+
+    uint16_t totalEntries = rd16(b + eocd + 10);
+    uint32_t cdSize = rd32(b + eocd + 12);
+    uint32_t cdOff = rd32(b + eocd + 16);
+    if ((uint64_t)cdOff + (uint64_t)cdSize > len) {
+        if (errOut) *errOut = @"Corrupted ZIP central directory";
+        return NO;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    size_t p = cdOff;
+    for (uint16_t i = 0; i < totalEntries; i++) {
+        if (p + 46 > len || rd32(b + p) != 0x02014b50u) {
+            if (errOut) *errOut = @"Invalid ZIP entry header";
+            return NO;
+        }
+        uint16_t method = rd16(b + p + 10);
+        uint32_t crcExp = rd32(b + p + 16);
+        uint32_t compSize = rd32(b + p + 20);
+        uint32_t uncompSize = rd32(b + p + 24);
+        uint16_t nameLen = rd16(b + p + 28);
+        uint16_t extraLen = rd16(b + p + 30);
+        uint16_t commLen = rd16(b + p + 32);
+        uint32_t localOff = rd32(b + p + 42);
+
+        if (p + 46 + nameLen + extraLen + commLen > len) {
+            if (errOut) *errOut = @"Truncated ZIP entry";
+            return NO;
+        }
+        NSString *name = [[NSString alloc] initWithBytes:(b + p + 46) length:nameLen encoding:NSUTF8StringEncoding];
+        p += 46 + nameLen + extraLen + commLen;
+        if (!name || [name hasPrefix:@"__MACOSX/"] || [name rangeOfString:@"__MACOSX/"].location != NSNotFound) continue;
+        if (!is_safe_zip_relpath(name)) {
+            if (errOut) *errOut = @"Unsafe path inside ZIP archive";
+            return NO;
+        }
+
+        NSString *dst = [outDir stringByAppendingPathComponent:name];
+        if ([name hasSuffix:@"/"]) {
+            [fm createDirectoryAtPath:dst withIntermediateDirectories:YES attributes:nil error:nil];
+            continue;
+        }
+
+        if ((uint64_t)localOff + 30 > len || rd32(b + localOff) != 0x04034b50u) {
+            if (errOut) *errOut = @"Corrupted local ZIP header";
+            return NO;
+        }
+        uint16_t lNameLen = rd16(b + localOff + 26);
+        uint16_t lExtraLen = rd16(b + localOff + 28);
+        size_t dataOff = (size_t)localOff + 30 + lNameLen + lExtraLen;
+        if (dataOff + compSize > len) {
+            if (errOut) *errOut = @"Truncated ZIP payload";
+            return NO;
+        }
+        if (uncompSize > 256u * 1024u * 1024u) {
+            if (errOut) *errOut = @"ZIP entry too large";
+            return NO;
+        }
+
+        NSData *outData = nil;
+        if (method == 0) {
+            outData = [NSData dataWithBytes:(b + dataOff) length:compSize];
+        } else if (method == 8) {
+            NSMutableData *buf = [NSMutableData dataWithLength:uncompSize];
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_in = (Bytef *)(b + dataOff);
+            zs.avail_in = (uInt)compSize;
+            zs.next_out = (Bytef *)buf.mutableBytes;
+            zs.avail_out = (uInt)uncompSize;
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                if (errOut) *errOut = @"zlib init failed";
+                return NO;
+            }
+            int zrc = inflate(&zs, Z_FINISH);
+            inflateEnd(&zs);
+            if (zrc != Z_STREAM_END || zs.total_out != uncompSize) {
+                if (errOut) *errOut = @"zlib inflate failed";
+                return NO;
+            }
+            outData = buf;
+        } else {
+            if (errOut) *errOut = [NSString stringWithFormat:@"Unsupported ZIP compression method %u", method];
+            return NO;
+        }
+
+        uLong crcGot = crc32(0L, Z_NULL, 0);
+        if (outData.length > 0) crcGot = crc32(crcGot, (const Bytef *)outData.bytes, (uInt)outData.length);
+        if ((uint32_t)crcGot != crcExp) {
+            if (errOut) *errOut = @"ZIP CRC32 mismatch";
+            return NO;
+        }
+
+        [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+        if (![outData writeToFile:dst options:0 error:nil]) {
+            if (errOut) *errOut = @"Failed to write extracted file";
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static id patch_plist_recursive(id obj, NSString *key, id val, BOOL recursive) {
+    if ([obj isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *d = (NSMutableDictionary *)obj;
+        if (d[key] != nil) d[key] = val;
+        if (recursive) {
+            for (NSString *k in [d allKeys]) {
+                patch_plist_recursive(d[k], key, val, YES);
+            }
+        }
+        return d;
+    } else if ([obj isKindOfClass:[NSMutableArray class]] && recursive) {
+        for (id item in (NSMutableArray *)obj) {
+            patch_plist_recursive(item, key, val, YES);
+        }
+    }
+    return obj;
+}
+
+static void chmod_tree_standard(NSString *path) {
+    char *paths[] = { (char *)path.UTF8String, NULL };
+    FTS *ftsp = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!ftsp) return;
+    FTSENT *ent;
+    while ((ent = fts_read(ftsp)) != NULL) {
+        if (ent->fts_info == FTS_D) {
+            chmod(ent->fts_path, 0755);
+            chown(ent->fts_path, 0, 0);
+        } else if (ent->fts_info == FTS_F) {
+            chmod(ent->fts_path, 0644);
+            chown(ent->fts_path, 0, 0);
+        }
+    }
+    fts_close(ftsp);
+}
+
+static BOOL is_stock_wallpaper_id(NSInteger wid) {
+    static const NSInteger stockIds[] = {
+        365, 370, 375, 380, 385, 390, 395, 400,
+        1510, 1520, 1530, 1540, 1550, 1560,
+        1750, 1760, 1770, 1780, 1880, 1890,
+        5010, 7365, 7370, 7375, 7380, 7385, 7390, 7395,
+        7400, 7410, 7420
+    };
+    for (size_t i = 0; i < sizeof(stockIds) / sizeof(stockIds[0]); i++) {
+        if (stockIds[i] == wid) return YES;
+    }
+    return NO;
+}
+
+static NSString *yg_collection_uuid_for_id(NSInteger wid) {
+    return [NSString stringWithFormat:@"F0716000-0000-4000-8000-%012lX", (unsigned long)wid];
+}
+
+static void ensure_collections_plist_backup(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:@WP_COLLECTIONS_BACKUP]) return;
+    [fm createDirectoryAtPath:@"/usr/local/share/backups" withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *orig = [NSData dataWithContentsOfFile:@WP_COLLECTIONS_PLIST];
+    if (orig && orig.length > 16) {
+        [orig writeToFile:@WP_COLLECTIONS_BACKUP options:NSDataWritingAtomic error:nil];
+        chmod(WP_COLLECTIONS_BACKUP, 0644);
+        chown(WP_COLLECTIONS_BACKUP, 0, 0);
+    }
+}
+
+static void collect_wallpaper_bundles(NSString *dir, NSMutableArray<NSString *> *out) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"__MACOSX"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir] || !isDir) continue;
+        if ([name.lowercaseString hasSuffix:@".wallpaper"] &&
+            [fm fileExistsAtPath:[full stringByAppendingPathComponent:@"Wallpaper.plist"]]) {
+            [out addObject:full];
+        } else {
+            collect_wallpaper_bundles(full, out);
+        }
+    }
+}
+
+static BOOL install_system_wallpapers(NSArray<NSString *> *bundles, NSString *archiveBaseName, NSMutableArray *installed) {
+    if (bundles.count == 0) return NO;
+    ensure_rootfs_rw();
+    ensure_collections_plist_backup();
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableDictionary *ci = read_plist_dict(@WP_COLLECTIONS_PLIST) ?: [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [ci[@"order"] isKindOfClass:[NSArray class]]
+        ? [ci[@"order"] mutableCopy]
+        : [NSMutableArray array];
+
+    NSMutableArray<NSDictionary *> *parsed = [NSMutableArray array];
+    NSMutableSet<NSString *> *families = [NSMutableSet set];
+    for (NSString *srcWp in bundles) {
+        NSString *wpPlistPath = [srcWp stringByAppendingPathComponent:@"Wallpaper.plist"];
+        NSMutableDictionary *wp = read_plist_dict(wpPlistPath);
+        if (!wp) continue;
+        NSInteger wid = [wp[@"identifier"] integerValue];
+        if (wid <= 0 || is_stock_wallpaper_id(wid)) {
+            wid = 80000 + (NSInteger)arc4random_uniform(19000);
+        }
+        wp[@"identifier"] = @(wid);
+        [wp removeObjectForKey:@"productTypes"];
+        wp[@"logicalScreenClass"] = @"any";
+        if ([wp[@"assets"] isKindOfClass:[NSMutableDictionary class]]) {
+            patch_plist_recursive(wp[@"assets"], @"identifier", @(wid), YES);
+        }
+        NSString *fam = [wp[@"family"] isKindOfClass:[NSString class]] ? wp[@"family"] : @"";
+        NSString *wpName = [wp[@"name"] isKindOfClass:[NSString class]] ? wp[@"name"] : [NSString stringWithFormat:@"Wallpaper %ld", (long)wid];
+        if (fam.length > 0) [families addObject:fam];
+        [parsed addObject:@{@"src": srcWp, @"plist": wp, @"wid": @(wid), @"family": fam, @"name": wpName}];
+    }
+    if (parsed.count == 0) return NO;
+
+    NSMutableArray<NSDictionary *> *groups = [NSMutableArray array];
+    if (parsed.count > 1 && (families.count <= 1 || parsed.count > 3)) {
+        NSString *gName = (archiveBaseName.length > 0) ? archiveBaseName : (families.anyObject ?: parsed.firstObject[@"name"]);
+        [groups addObject:@{@"name": gName, @"items": parsed}];
+    } else {
+        NSMutableDictionary<NSString *, NSMutableArray *> *byFam = [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *famOrder = [NSMutableArray array];
+        for (NSDictionary *p in parsed) {
+            NSString *key = [p[@"family"] length] > 0 ? p[@"family"] : [NSString stringWithFormat:@"id_%@", p[@"wid"]];
+            if (!byFam[key]) {
+                byFam[key] = [NSMutableArray array];
+                [famOrder addObject:key];
+            }
+            [byFam[key] addObject:p];
+        }
+        for (NSString *k in famOrder) {
+            NSArray *items = byFam[k];
+            NSString *gName = (items.count == 1) ? items.firstObject[@"name"] : k;
+            [groups addObject:@{@"name": gName, @"items": items}];
+        }
+    }
+
+    for (NSDictionary *grp in groups) {
+        NSArray<NSDictionary *> *items = grp[@"items"];
+        NSString *gName = grp[@"name"];
+        NSInteger firstId = [items.firstObject[@"wid"] integerValue];
+        NSString *collUuid = yg_collection_uuid_for_id(firstId);
+        NSString *collDir = [@WP_COLLECTIONS_DIR stringByAppendingPathComponent:[NSString stringWithFormat:@"yg_%ld.wallpaperCollection", (long)firstId]];
+        NSString *wallpapersDir = [collDir stringByAppendingPathComponent:@"Wallpapers"];
+
+        [fm removeItemAtPath:collDir error:nil];
+        [fm createDirectoryAtPath:wallpapersDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSMutableArray<NSNumber *> *idOrder = [NSMutableArray array];
+        for (NSDictionary *it in items) {
+            NSString *srcWp = it[@"src"];
+            NSDictionary *wp = it[@"plist"];
+            NSNumber *widNum = it[@"wid"];
+            NSString *dstWp = [wallpapersDir stringByAppendingPathComponent:[srcWp lastPathComponent]];
+            [fm removeItemAtPath:dstWp error:nil];
+            if (![fm copyItemAtPath:srcWp toPath:dstWp error:nil]) continue;
+            write_plist_atomic(wp, [dstWp stringByAppendingPathComponent:@"Wallpaper.plist"], 0, 0, 0644);
+            [idOrder addObject:widNum];
+        }
+        if (idOrder.count == 0) {
+            [fm removeItemAtPath:collDir error:nil];
+            continue;
+        }
+
+        NSMutableDictionary *wcPlist = [@{
+            @"identifier": collUuid,
+            @"name": gName,
+            @"isLegacyContent": @NO,
+            @"source": @"Apple",
+            @"order": idOrder
+        } mutableCopy];
+        if (idOrder.count > 1) {
+            wcPlist[@"wallpapersShareBaseAppearance"] = @YES;
+        }
+        write_plist_atomic(wcPlist, [collDir stringByAppendingPathComponent:@"WallpaperCollection.plist"], 0, 0, 0644);
+
+        NSDictionary *infoPlist = @{
+            @"CFBundleDevelopmentRegion": @"en",
+            @"CFBundleIdentifier": [NSString stringWithFormat:@"com.yigitzra1n.wallpaper.%ld", (long)firstId],
+            @"CFBundleInfoDictionaryVersion": @"6.0",
+            @"CFBundleName": gName,
+            @"CFBundlePackageType": @"BNDL",
+            @"CFBundleShortVersionString": @"1.0",
+            @"CFBundleVersion": @"1"
+        };
+        write_plist_atomic(infoPlist, [collDir stringByAppendingPathComponent:@"Info.plist"], 0, 0, 0644);
+        chmod_tree_standard(collDir);
+
+        [order removeObject:collUuid];
+        [order insertObject:collUuid atIndex:0];
+        [installed addObject:@{@"ext": @"com.apple.WallpaperKit.CollectionsPoster", @"uuid": [NSString stringWithFormat:@"yg_%ld", (long)firstId]}];
+    }
+
+    if (installed.count == 0) return NO;
+    ci[@"order"] = order;
+    write_plist_atomic(ci, @WP_COLLECTIONS_PLIST, 0, 0, 0644);
+    return YES;
+}
+
+static void remove_yg_collection_by_id(NSInteger wid) {
+    if (wid <= 0) return;
+    ensure_rootfs_rw();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *collDir = [@WP_COLLECTIONS_DIR stringByAppendingPathComponent:[NSString stringWithFormat:@"yg_%ld.wallpaperCollection", (long)wid]];
+    if ([fm fileExistsAtPath:collDir]) {
+        [fm removeItemAtPath:collDir error:nil];
+    }
+    NSString *collUuid = yg_collection_uuid_for_id(wid);
+    NSMutableDictionary *ci = read_plist_dict(@WP_COLLECTIONS_PLIST);
+    if (ci && [ci[@"order"] isKindOfClass:[NSArray class]]) {
+        NSMutableArray *order = [ci[@"order"] mutableCopy];
+        if ([order containsObject:collUuid]) {
+            [order removeObject:collUuid];
+            ci[@"order"] = order;
+            write_plist_atomic(ci, @WP_COLLECTIONS_PLIST, 0, 0, 0644);
+        }
+    }
+}
+
+static void remove_all_yg_collections(void) {
+    ensure_rootfs_rw();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:@WP_COLLECTIONS_DIR error:nil];
+    for (NSString *it in items) {
+        if ([it hasPrefix:@"yg_"] && [it hasSuffix:@".wallpaperCollection"]) {
+            [fm removeItemAtPath:[@WP_COLLECTIONS_DIR stringByAppendingPathComponent:it] error:nil];
+        }
+    }
+    if ([fm fileExistsAtPath:@WP_COLLECTIONS_BACKUP]) {
+        NSData *orig = [NSData dataWithContentsOfFile:@WP_COLLECTIONS_BACKUP];
+        if (orig && orig.length > 16) {
+            NSString *tmp = [@WP_COLLECTIONS_PLIST stringByAppendingString:@".ygtmp"];
+            if ([orig writeToFile:tmp options:0 error:nil]) {
+                chmod(tmp.UTF8String, 0644);
+                chown(tmp.UTF8String, 0, 0);
+                rename(tmp.UTF8String, WP_COLLECTIONS_PLIST);
+            }
+        }
+    } else {
+        NSMutableDictionary *ci = read_plist_dict(@WP_COLLECTIONS_PLIST);
+        if (ci && [ci[@"order"] isKindOfClass:[NSArray class]]) {
+            NSMutableArray *filtered = [NSMutableArray array];
+            for (NSString *u in ci[@"order"]) {
+                if (![u isKindOfClass:[NSString class]] || ![u hasPrefix:@"F0716000-"]) {
+                    [filtered addObject:u];
+                }
+            }
+            ci[@"order"] = filtered;
+            write_plist_atomic(ci, @WP_COLLECTIONS_PLIST, 0, 0, 0644);
+        }
+    }
+}
+
+static void copy_and_patch_descriptor(NSString *srcDir, NSString *dstDir, NSInteger randId) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:srcDir error:nil];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"__MACOSX"]) continue;
+        NSString *s = [srcDir stringByAppendingPathComponent:name];
+        NSString *d = [dstDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:s isDirectory:&isDir]) continue;
+        if (isDir) {
+            copy_and_patch_descriptor(s, d, randId);
+        } else {
+            if ([name isEqualToString:@"com.apple.posterkit.provider.descriptor.identifier"]) {
+                NSString *idStr = [NSString stringWithFormat:@"%ld", (long)randId];
+                [idStr writeToFile:d atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } else if ([name isEqualToString:@"com.apple.posterkit.provider.contents.userInfo"]) {
+                NSMutableDictionary *pl = read_plist_dict(s);
+                if (pl) {
+                    NSString *idStr = [NSString stringWithFormat:@"%ld", (long)randId];
+                    patch_plist_recursive(pl, @"wallpaperRepresentingIdentifier", idStr, YES);
+                    write_plist_atomic(pl, d, 501, 501, 0644);
+                } else {
+                    [fm removeItemAtPath:d error:nil];
+                    [fm copyItemAtPath:s toPath:d error:nil];
+                }
+            } else if ([name hasSuffix:@"Wallpaper.plist"]) {
+                NSMutableDictionary *pl = read_plist_dict(s);
+                if (pl) {
+                    patch_plist_recursive(pl, @"identifier", @(randId), NO);
+                    write_plist_atomic(pl, d, 501, 501, 0644);
+                } else {
+                    [fm removeItemAtPath:d error:nil];
+                    [fm copyItemAtPath:s toPath:d error:nil];
+                }
+            } else {
+                [fm removeItemAtPath:d error:nil];
+                [fm copyItemAtPath:s toPath:d error:nil];
+            }
+            chown(d.UTF8String, 501, 501);
+            chmod(d.UTF8String, 0644);
+        }
+    }
+}
+
+static void merge_tree_mobile(NSString *srcDir, NSString *dstDir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:srcDir error:nil];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"__MACOSX"]) continue;
+        NSString *s = [srcDir stringByAppendingPathComponent:name];
+        NSString *d = [dstDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:s isDirectory:&isDir]) continue;
+        if (isDir) {
+            merge_tree_mobile(s, d);
+        } else {
+            [fm removeItemAtPath:d error:nil];
+            [fm copyItemAtPath:s toPath:d error:nil];
+            chown(d.UTF8String, 501, 501);
+            chmod(d.UTF8String, 0644);
+        }
+    }
+}
+
+static void scan_tendies_dir(NSString *curDir, NSString *containerPath, BOOL allowUnsafe, NSMutableArray *installed, BOOL *sawUnsafe, BOOL *didContainer) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [[fm contentsOfDirectoryAtPath:curDir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"."] || [name isEqualToString:@"__MACOSX"]) continue;
+        NSString *full = [curDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir] || !isDir) continue;
+        NSString *low = name.lowercaseString;
+        if ([low isEqualToString:@"container"]) {
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:full];
+            NSString *rel;
+            while ((rel = [en nextObject])) {
+                if ([rel rangeOfString:@"PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3"].location != NSNotFound) {
+                    *sawUnsafe = YES;
+                    break;
+                }
+            }
+            if (*sawUnsafe && !allowUnsafe) return;
+            NSString *prbBase = [full stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+            BOOL prbIsDir = NO;
+            if ([fm fileExistsAtPath:prbBase isDirectory:&prbIsDir] && prbIsDir) {
+                NSArray<NSString *> *verDirs = [[fm contentsOfDirectoryAtPath:prbBase error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+                NSUInteger beforeCount = installed.count;
+                for (NSString *vdir in verDirs) {
+                    if ([vdir hasPrefix:@"."]) continue;
+                    NSString *extRoot = [[prbBase stringByAppendingPathComponent:vdir] stringByAppendingPathComponent:@"Extensions"];
+                    BOOL extIsDir = NO;
+                    if (![fm fileExistsAtPath:extRoot isDirectory:&extIsDir] || !extIsDir) continue;
+                    NSArray<NSString *> *exts = [[fm contentsOfDirectoryAtPath:extRoot error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+                    for (NSString *ext in exts) {
+                        if ([ext hasPrefix:@"."]) continue;
+                        NSString *descDir = [[extRoot stringByAppendingPathComponent:ext] stringByAppendingPathComponent:@"descriptors"];
+                        BOOL descIsDir = NO;
+                        if (![fm fileExistsAtPath:descDir isDirectory:&descIsDir] || !descIsDir) continue;
+                        NSString *dstBase = [containerPath stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"Library/Application Support/PRBPosterExtensionDataStore/59/Extensions/%@/descriptors", ext]];
+                        [fm createDirectoryAtPath:dstBase withIntermediateDirectories:YES attributes:nil error:nil];
+                        NSArray<NSString *> *subs = [[fm contentsOfDirectoryAtPath:descDir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+                        for (NSString *sub in subs) {
+                            if ([sub hasPrefix:@"."] || [sub isEqualToString:@"__MACOSX"]) continue;
+                            NSString *subFull = [descDir stringByAppendingPathComponent:sub];
+                            BOOL subDir = NO;
+                            if (![fm fileExistsAtPath:subFull isDirectory:&subDir] || !subDir) continue;
+                            NSString *newUuid = [[NSUUID UUID] UUIDString].uppercaseString;
+                            NSInteger rid = 10000 + (NSInteger)arc4random_uniform(89000);
+                            NSString *dstDesc = [dstBase stringByAppendingPathComponent:newUuid];
+                            copy_and_patch_descriptor(subFull, dstDesc, rid);
+                            chown_recursive(dstDesc, 501, 501);
+                            [installed addObject:@{@"ext": ext, @"uuid": newUuid}];
+                        }
+                    }
+                }
+                if (installed.count > beforeCount) {
+                    return;
+                }
+            }
+            merge_tree_mobile(full, containerPath);
+            *didContainer = YES;
+            return;
+        } else if ([low rangeOfString:@"descriptor"].location != NSNotFound) {
+            NSString *ext = @"com.apple.WallpaperKit.CollectionsPoster";
+            if ([low rangeOfString:@"video"].location != NSNotFound || [low rangeOfString:@"photos"].location != NSNotFound) {
+                ext = @"com.apple.PhotosUIPrivate.PhotosPosterProvider";
+            } else if ([low rangeOfString:@"mercury"].location != NSNotFound) {
+                ext = @"com.apple.MercuryPoster";
+            }
+            NSString *dstBase = [containerPath stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"Library/Application Support/PRBPosterExtensionDataStore/59/Extensions/%@/descriptors", ext]];
+            [fm createDirectoryAtPath:dstBase withIntermediateDirectories:YES attributes:nil error:nil];
+
+            NSArray<NSString *> *subs = [[fm contentsOfDirectoryAtPath:full error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+            BOOL ordered = ([low rangeOfString:@"ordered"].location != NSNotFound);
+            NSInteger baseId = 10000 + (NSInteger)arc4random_uniform(80000);
+            NSInteger idx = 0;
+            for (NSString *sub in subs) {
+                if ([sub hasPrefix:@"."] || [sub isEqualToString:@"__MACOSX"]) continue;
+                NSString *subFull = [full stringByAppendingPathComponent:sub];
+                BOOL subDir = NO;
+                if (![fm fileExistsAtPath:subFull isDirectory:&subDir] || !subDir) continue;
+                NSString *newUuid = [[NSUUID UUID] UUIDString].uppercaseString;
+                NSInteger rid = ordered ? (baseId + (NSInteger)subs.count - idx) : (10000 + (NSInteger)arc4random_uniform(89000));
+                idx++;
+                NSString *dstDesc = [dstBase stringByAppendingPathComponent:newUuid];
+                copy_and_patch_descriptor(subFull, dstDesc, rid);
+                chown_recursive(dstDesc, 501, 501);
+                [installed addObject:@{@"ext": ext, @"uuid": newUuid}];
+            }
+        } else {
+            scan_tendies_dir(full, containerPath, allowUnsafe, installed, sawUnsafe, didContainer);
+        }
+    }
+}
+
+static void refresh_posterboard(NSString *container) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *gdir = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore/59/GalleryCache"];
+    NSArray<NSString *> *gitems = [fm contentsOfDirectoryAtPath:gdir error:nil];
+    for (NSString *g in gitems) {
+        [fm removeItemAtPath:[gdir stringByAppendingPathComponent:g] error:nil];
+    }
+    NSString *prefPath = [container stringByAppendingPathComponent:@"Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"];
+    write_plist_atomic(@{@"PBF_LOCALE_DID_CHANGE": @YES, @"PBF_RESET_FILE_PROTECTIONS": @YES}, prefPath, 501, 501, 0644);
+    sync();
+    run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"PosterBoard", @"CollectionsPoster", @"duetexpertd"]);
+}
+
+static int cmd_install_tendies(NSString *zipPath, BOOL allowUnsafe) {
+    NSString *container = find_posterboard_container();
+    if (!container) {
+        print_json(@{@"ok": @NO, @"error": @"PosterBoard container not found on device"});
+        return 1;
+    }
+    NSString *tmpDir = [NSString stringWithFormat:@"/tmp/yg_tendies_%u", arc4random()];
+    NSString *errStr = nil;
+    if (!extract_zip_to_dir(zipPath, tmpDir, &errStr)) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": errStr ?: @"ZIP extraction failed"});
+        return 1;
+    }
+
+    NSMutableArray *installed = [NSMutableArray array];
+    BOOL sawUnsafe = NO;
+    BOOL didContainer = NO;
+    NSMutableArray<NSString *> *wpBundles = [NSMutableArray array];
+    collect_wallpaper_bundles(tmpDir, wpBundles);
+    if (wpBundles.count > 0) {
+        NSString *baseName = [[zipPath lastPathComponent] stringByDeletingPathExtension];
+        if ([baseName hasPrefix:@"yg_import_"]) baseName = @"";
+        install_system_wallpapers(wpBundles, baseName, installed);
+    } else {
+        scan_tendies_dir(tmpDir, container, allowUnsafe, installed, &sawUnsafe, &didContainer);
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+
+    if (sawUnsafe && !allowUnsafe) {
+        print_json(@{@"ok": @NO, @"unsafe_container": @YES, @"error": @"This .tendies contains a full PosterBoard SQLite database container, which may conflict with iOS 16.7.16."});
+        return 2;
+    }
+    if (installed.count == 0 && !didContainer) {
+        print_json(@{@"ok": @NO, @"error": @"No valid descriptor or container folder found inside .tendies archive"});
+        return 1;
+    }
+
+    refresh_posterboard(container);
+    print_json(@{@"ok": @YES, @"installed_count": @(installed.count), @"container_applied": didContainer ? @YES : @NO, @"installed": installed});
+    return 0;
+}
+
+static int cmd_delete_descriptor(NSString *ext, NSString *uuid) {
+    if ([ext rangeOfString:@"/"].location != NSNotFound || [uuid rangeOfString:@"/"].location != NSNotFound ||
+        [ext rangeOfString:@".."].location != NSNotFound || [uuid rangeOfString:@".."].location != NSNotFound) {
+        print_json(@{@"ok": @NO, @"error": @"Invalid descriptor identifier"});
+        return 1;
+    }
+    NSString *container = find_posterboard_container();
+    if (!container) {
+        print_json(@{@"ok": @NO, @"error": @"PosterBoard container not found"});
+        return 1;
+    }
+    if ([uuid hasPrefix:@"yg_"]) {
+        NSInteger wid = (NSInteger)strtol([[uuid substringFromIndex:3] UTF8String], NULL, 10);
+        if (wid > 0) {
+            remove_yg_collection_by_id(wid);
+            refresh_posterboard(container);
+            print_json(@{@"ok": @YES});
+            return 0;
+        }
+    }
+    NSString *target = [container stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"Library/Application Support/PRBPosterExtensionDataStore/59/Extensions/%@/descriptors/%@", ext, uuid]];
+    if ([ext isEqualToString:@"com.apple.WallpaperKit.CollectionsPoster"]) {
+        NSString *did = [[NSString stringWithContentsOfFile:[target stringByAppendingPathComponent:@"com.apple.posterkit.provider.descriptor.identifier"] encoding:NSUTF8StringEncoding error:nil]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSInteger wid = (NSInteger)strtol(did.UTF8String ?: "", NULL, 10);
+        if (wid > 0) remove_yg_collection_by_id(wid);
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:target error:nil];
+    refresh_posterboard(container);
+    print_json(@{@"ok": @YES});
+    return 0;
+}
+
+static int cmd_reset_posterboard(NSString *mode) {
+    NSString *container = find_posterboard_container();
+    if (!container) {
+        print_json(@{@"ok": @NO, @"error": @"PosterBoard container not found"});
+        return 1;
+    }
+    NSString *base59 = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore/59"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([mode isEqualToString:@"collections"]) {
+        remove_all_yg_collections();
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"Extensions/com.apple.MercuryPoster/descriptors"] error:nil];
+    } else if ([mode isEqualToString:@"photos"]) {
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"Extensions/com.apple.PhotosUIPrivate.PhotosPosterProvider/descriptors"] error:nil];
+    } else if ([mode isEqualToString:@"gallery"]) {
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"GalleryCache"] error:nil];
+    } else if ([mode isEqualToString:@"all"]) {
+        remove_all_yg_collections();
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"Extensions/com.apple.MercuryPoster/descriptors"] error:nil];
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"Extensions/com.apple.PhotosUIPrivate.PhotosPosterProvider/descriptors"] error:nil];
+        [fm removeItemAtPath:[base59 stringByAppendingPathComponent:@"GalleryCache"] error:nil];
+    }
+    refresh_posterboard(container);
+    print_json(@{@"ok": @YES});
+    return 0;
+}
+
+static int cmd_respring(BOOL withBackboard) {
+    print_json(@{@"ok": @YES});
+    fflush(stdout);
+    usleep(80000);
+    if (withBackboard) {
+        run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"cfprefsd", @"backboardd", @"SpringBoard"]);
+    } else if (access("/var/jb/usr/bin/sbreload", X_OK) == 0) {
+        run_tool(@"/var/jb/usr/bin/sbreload", @[]);
+    } else {
+        run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"SpringBoard"]);
+    }
+    return 0;
+}
+
+static NSString *sha256_file_hex(NSString *path) {
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d) return nil;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, digest);
+    NSMutableString *s = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", digest[i]];
+    return s;
+}
+
+static int cmd_self_update(NSString *zipPath, NSString *expectedSha) {
+    if (expectedSha.length == 64) {
+        NSString *got = sha256_file_hex(zipPath);
+        if (!got || ![got.lowercaseString isEqualToString:expectedSha.lowercaseString]) {
+            print_json(@{@"ok": @NO, @"error": @"Update archive SHA-256 verification failed"});
+            return 1;
+        }
+    }
+    NSString *tmpDir = [NSString stringWithFormat:@"/tmp/yg_upd_%u", arc4random()];
+    NSString *errStr = nil;
+    if (!extract_zip_to_dir(zipPath, tmpDir, &errStr)) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": errStr ?: @"Update ZIP extraction failed"});
+        return 1;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *srcApp = [tmpDir stringByAppendingPathComponent:@"yigitzra1n.app"];
+    if (![fm fileExistsAtPath:[srcApp stringByAppendingPathComponent:@"yigitzra1n"]] ||
+        ![fm fileExistsAtPath:[srcApp stringByAppendingPathComponent:@"Info.plist"]]) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": @"Update package missing yigitzra1n.app bundle"});
+        return 1;
+    }
+
+    ensure_rootfs_rw();
+    NSString *dstNew = @"/Applications/yigitzra1n.app.new";
+    NSString *dstOld = @"/Applications/yigitzra1n.app.old";
+    NSString *dstApp = @"/Applications/yigitzra1n.app";
+    [fm removeItemAtPath:dstNew error:nil];
+    [fm removeItemAtPath:dstOld error:nil];
+    if (![fm moveItemAtPath:srcApp toPath:dstNew error:nil]) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": @"Failed to stage updated app bundle"});
+        return 1;
+    }
+    chown_recursive(dstNew, 0, 0);
+    chmod([dstNew stringByAppendingPathComponent:@"yigitzra1n"].UTF8String, 0755);
+    chmod([dstNew stringByAppendingPathComponent:@"yigitzra1n-helper"].UTF8String, 0755);
+
+    if ([fm fileExistsAtPath:dstApp]) {
+        rename(dstApp.UTF8String, dstOld.UTF8String);
+    }
+    if (rename(dstNew.UTF8String, dstApp.UTF8String) != 0) {
+        if ([fm fileExistsAtPath:dstOld]) rename(dstOld.UTF8String, dstApp.UTF8String);
+        [fm removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": @"Failed to swap updated app bundle"});
+        return 1;
+    }
+    [fm removeItemAtPath:dstOld error:nil];
+    [fm removeItemAtPath:tmpDir error:nil];
+    sync();
+    if (access("/var/jb/usr/bin/uicache", X_OK) == 0) {
+        run_tool(@"/var/jb/usr/bin/uicache", @[@"-p", dstApp]);
+    }
+    print_json(@{@"ok": @YES});
+    return 0;
+}
+
+static BOOL is_allowed_crash_name(NSString *name) {
+    if (!name.length || [name hasPrefix:@"."]) return NO;
+    NSString *low = name.lowercaseString;
+    NSArray<NSString *> *exts = @[@".ips", @".ips.synced", @".crash", @".panic", @".log", @".diag", @".analytics"];
+    for (NSString *e in exts) {
+        if ([low hasSuffix:e]) return YES;
+    }
+    return NO;
+}
+
+static NSString *classify_crash_name(NSString *name) {
+    NSString *low = name.lowercaseString;
+    if ([low hasPrefix:@"panic-full"] || [low hasPrefix:@"panic-base"] || [low containsString:@"panic"]) {
+        return @"panic";
+    }
+    if ([low hasSuffix:@".ips"] || [low hasSuffix:@".ips.synced"] || [low hasSuffix:@".crash"]) {
+        return @"crash";
+    }
+    return @"log";
+}
+
+static int cmd_crash_logs(void) {
+    NSArray<NSString *> *dirs = @[
+        @"/private/var/mobile/Library/Logs/CrashReporter",
+        @"/private/var/mobile/Library/Logs/CrashReporter/Panics",
+        @"/private/var/mobile/Library/Logs/CrashReporter/Retired",
+        @"/Library/Logs/CrashReporter"
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *dir in dirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        if (!entries) continue;
+        for (NSString *name in entries) {
+            if (!is_allowed_crash_name(name)) continue;
+            NSString *full = [dir stringByAppendingPathComponent:name];
+            if ([seen containsObject:full]) continue;
+            [seen addObject:full];
+            struct stat st;
+            if (lstat(full.UTF8String, &st) != 0) continue;
+            if (!S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+            [items addObject:@{
+                @"name": name,
+                @"path": full,
+                @"size": @((long long)st.st_size),
+                @"mtime": @((long long)st.st_mtime),
+                @"category": classify_crash_name(name)
+            }];
+        }
+    }
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long ma = [a[@"mtime"] longLongValue];
+        long long mb = [b[@"mtime"] longLongValue];
+        if (ma != mb) return (mb > ma) ? NSOrderedDescending : NSOrderedAscending;
+        return [a[@"name"] compare:b[@"name"]];
+    }];
+    if (items.count > 150) {
+        [items removeObjectsInRange:NSMakeRange(150, items.count - 150)];
+    }
+    print_json(@{@"ok": @YES, @"logs": items});
+    return 0;
+}
+
+static int cmd_read_crash_log(NSString *path) {
+    if (!path.length || [path containsString:@".."] || [path containsString:@"\n"]) {
+        fprintf(stderr, "Invalid crash log path\n");
+        return 1;
+    }
+    NSArray<NSString *> *allowed = @[
+        @"/private/var/mobile/Library/Logs/CrashReporter/",
+        @"/var/mobile/Library/Logs/CrashReporter/",
+        @"/Library/Logs/CrashReporter/"
+    ];
+    BOOL okPref = NO;
+    for (NSString *p in allowed) {
+        if ([path hasPrefix:p]) { okPref = YES; break; }
+    }
+    if (!okPref || !is_allowed_crash_name(path.lastPathComponent)) {
+        fprintf(stderr, "Path not allowed\n");
+        return 1;
+    }
+    struct stat st;
+    if (lstat(path.UTF8String, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "File not found\n");
+        return 1;
+    }
+    if (st.st_size <= 0 || st.st_size > 5 * 1024 * 1024) {
+        fprintf(stderr, "File size out of bounds\n");
+        return 1;
+    }
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d) {
+        fprintf(stderr, "Failed reading file\n");
+        return 1;
+    }
+    fwrite(d.bytes, 1, d.length, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+static NSString *utc_now_iso_str(void) {
+    time_t now = time(NULL);
+    struct tm g;
+    gmtime_r(&now, &g);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &g);
+    return [NSString stringWithUTF8String:buf];
+}
+
+static NSInteger compare_dot_versions(NSString *a, NSString *b) {
+    NSArray<NSString *> *pa = [[a ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"vV "]] componentsSeparatedByString:@"."];
+    NSArray<NSString *> *pb = [[b ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"vV "]] componentsSeparatedByString:@"."];
+    NSUInteger n = MAX(pa.count, pb.count);
+    for (NSUInteger i = 0; i < n; i++) {
+        NSInteger va = (i < pa.count) ? pa[i].integerValue : 0;
+        NSInteger vb = (i < pb.count) ? pb[i].integerValue : 0;
+        if (va != vb) return (va > vb) ? 1 : -1;
+    }
+    return 0;
+}
+
+static uint32_t yg_read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void yg_write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFF);
+    p[1] = (uint8_t)((v >> 16) & 0xFF);
+    p[2] = (uint8_t)((v >> 8) & 0xFF);
+    p[3] = (uint8_t)(v & 0xFF);
+}
+
+static void yg_write_be64(uint8_t *p, uint64_t v) {
+    yg_write_be32(p, (uint32_t)(v >> 32));
+    yg_write_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFULL));
+}
+
+static BOOL inject_weak_dylib_and_adhoc_sign(NSString *binPath,
+                                             NSString *dylibPath,
+                                             NSString *defaultIdent,
+                                             NSString *backupPath,
+                                             NSString **errOut) {
+    struct stat st;
+    if (stat(binPath.UTF8String, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"Binary not found: %@", binPath];
+        return NO;
+    }
+
+    NSMutableData *data = [NSMutableData dataWithContentsOfFile:binPath];
+    if (!data || data.length < sizeof(struct mach_header_64)) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"Failed reading Mach-O: %@", binPath];
+        return NO;
+    }
+
+    uint8_t *bytes = (uint8_t *)data.mutableBytes;
+    struct mach_header_64 *mh = (struct mach_header_64 *)bytes;
+    if (mh->magic != MH_MAGIC_64) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"Not a 64-bit Mach-O: %@", binPath];
+        return NO;
+    }
+
+    uint32_t hdrSize = sizeof(struct mach_header_64);
+    uint32_t ncmds = mh->ncmds;
+    uint32_t sizeofcmds = mh->sizeofcmds;
+    if ((uint64_t)hdrSize + sizeofcmds > data.length) {
+        if (errOut) *errOut = @"Corrupt Mach-O load commands";
+        return NO;
+    }
+
+    const char *dylibCStr = dylibPath.UTF8String;
+    size_t dylibLen = strlen(dylibCStr);
+    BOOL hasDylib = (memmem(bytes + hdrSize, sizeofcmds, dylibCStr, dylibLen) != NULL);
+
+    uint32_t minSecOff = (uint32_t)data.length;
+    uint64_t textFileSize = 0;
+    uint32_t linkeditLcOff = 0;
+    uint32_t csLcOff = 0;
+    uint32_t origCsOff = 0;
+    uint32_t origCsSize = 0;
+
+    uint32_t off = hdrSize;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (off + sizeof(struct load_command) > hdrSize + sizeofcmds) break;
+        struct load_command *lc = (struct load_command *)(bytes + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > hdrSize + sizeofcmds) break;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)(bytes + off);
+            if (strncmp(seg->segname, "__TEXT", 16) == 0) {
+                textFileSize = seg->filesize;
+            } else if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) {
+                linkeditLcOff = off;
+            }
+            uint32_t secStart = off + (uint32_t)sizeof(struct segment_command_64);
+            for (uint32_t s = 0; s < seg->nsects; s++) {
+                uint32_t sOff = secStart + s * (uint32_t)sizeof(struct section_64);
+                if (sOff + sizeof(struct section_64) > off + lc->cmdsize) break;
+                struct section_64 *sec = (struct section_64 *)(bytes + sOff);
+                if (sec->offset > 0 && sec->offset < minSecOff) {
+                    minSecOff = sec->offset;
+                }
+            }
+        } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            struct linkedit_data_command *cs = (struct linkedit_data_command *)(bytes + off);
+            csLcOff = off;
+            origCsOff = cs->dataoff;
+            origCsSize = cs->datasize;
+        }
+        off += lc->cmdsize;
+    }
+
+    if (linkeditLcOff == 0) {
+        if (errOut) *errOut = @"Missing __LINKEDIT segment";
+        return NO;
+    }
+
+    NSString *identStr = defaultIdent;
+    NSData *xmlEntBlob = nil;
+    NSData *derEntBlob = nil;
+    BOOL existingAdhoc = NO;
+
+    if (origCsOff > 0 && origCsSize >= 12 && (uint64_t)origCsOff + origCsSize <= data.length) {
+        const uint8_t *sb = bytes + origCsOff;
+        if (yg_read_be32(sb) == 0xFADE0CC0U) {
+            uint32_t count = yg_read_be32(sb + 8);
+            for (uint32_t i = 0; i < count && (12 + (i + 1) * 8) <= origCsSize; i++) {
+                uint32_t stype = yg_read_be32(sb + 12 + i * 8);
+                uint32_t boff = yg_read_be32(sb + 12 + i * 8 + 4);
+                if (boff + 8 > origCsSize) continue;
+                uint32_t bmagic = yg_read_be32(sb + boff);
+                uint32_t blen = yg_read_be32(sb + boff + 4);
+                if (blen < 8 || boff + blen > origCsSize) continue;
+                if (stype == 0 && bmagic == 0xFADE0C02U && blen >= 24) {
+                    uint32_t cflags = yg_read_be32(sb + boff + 12);
+                    existingAdhoc = ((cflags & 0x2U) != 0);
+                    uint32_t ioff = yg_read_be32(sb + boff + 20);
+                    if (ioff > 0 && ioff < blen) {
+                        const char *idPtr = (const char *)(sb + boff + ioff);
+                        size_t maxLen = blen - ioff;
+                        size_t n = strnlen(idPtr, maxLen);
+                        if (n > 0 && n < maxLen) {
+                            NSString *parsed = [[NSString alloc] initWithBytes:idPtr length:n encoding:NSUTF8StringEncoding];
+                            if (parsed.length) identStr = parsed;
+                        }
+                    }
+                } else if (stype == 5 && bmagic == 0xFADE7171U) {
+                    xmlEntBlob = [NSData dataWithBytes:(sb + boff) length:blen];
+                } else if (stype == 7 && bmagic == 0xFADE7172U) {
+                    derEntBlob = [NSData dataWithBytes:(sb + boff) length:blen];
+                }
+            }
+        }
+    }
+
+    if (hasDylib && existingAdhoc) {
+        return YES;
+    }
+
+    if (backupPath.length) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:backupPath]) {
+            [fm createDirectoryAtPath:[backupPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+            [fm copyItemAtPath:binPath toPath:backupPath error:nil];
+        }
+    }
+
+    // 1. Inject LC_LOAD_WEAK_DYLIB if missing
+    if (!hasDylib) {
+        uint32_t lcSize = (uint32_t)((sizeof(struct dylib_command) + dylibLen + 1 + 7) & ~7ULL);
+        uint32_t endCmds = hdrSize + sizeofcmds;
+        if (minSecOff < endCmds || (minSecOff - endCmds) < lcSize) {
+            if (errOut) *errOut = @"Insufficient Mach-O header padding for dylib injection";
+            return NO;
+        }
+        struct dylib_command dc;
+        memset(&dc, 0, sizeof(dc));
+        dc.cmd = LC_LOAD_WEAK_DYLIB;
+        dc.cmdsize = lcSize;
+        dc.dylib.name.offset = sizeof(struct dylib_command);
+        dc.dylib.timestamp = 2;
+        dc.dylib.current_version = 0x10000;
+        dc.dylib.compatibility_version = 0x10000;
+        memset(bytes + endCmds, 0, lcSize);
+        memcpy(bytes + endCmds, &dc, sizeof(dc));
+        memcpy(bytes + endCmds + sizeof(struct dylib_command), dylibCStr, dylibLen + 1);
+        ncmds += 1;
+        sizeofcmds += lcSize;
+        mh->ncmds = ncmds;
+        mh->sizeofcmds = sizeofcmds;
+    }
+
+    // 2. Ensure LC_CODE_SIGNATURE exists
+    if (csLcOff == 0) {
+        uint32_t lcSize = (uint32_t)sizeof(struct linkedit_data_command);
+        uint32_t endCmds = hdrSize + sizeofcmds;
+        if (minSecOff < endCmds || (minSecOff - endCmds) < lcSize) {
+            if (errOut) *errOut = @"Insufficient Mach-O header padding for LC_CODE_SIGNATURE";
+            return NO;
+        }
+        struct linkedit_data_command cs;
+        memset(&cs, 0, sizeof(cs));
+        cs.cmd = LC_CODE_SIGNATURE;
+        cs.cmdsize = lcSize;
+        memcpy(bytes + endCmds, &cs, sizeof(cs));
+        csLcOff = endCmds;
+        ncmds += 1;
+        sizeofcmds += lcSize;
+        mh->ncmds = ncmds;
+        mh->sizeofcmds = sizeofcmds;
+    }
+
+    // 3. Strip previous signature and align codeLimit to 16 bytes
+    uint32_t codeLimit = (origCsOff > 0 && origCsOff <= data.length) ? origCsOff : (uint32_t)data.length;
+    uint32_t alignedCodeLimit = (codeLimit + 15U) & ~15U;
+    [data setLength:codeLimit];
+    if (alignedCodeLimit > codeLimit) {
+        uint8_t zeros[16] = {0};
+        [data appendBytes:zeros length:(alignedCodeLimit - codeLimit)];
+    }
+    codeLimit = alignedCodeLimit;
+
+    // 4. Compute CodeDirectory + SuperBlob sizes BEFORE hashing page 0
+    const char *idCStr = identStr.UTF8String;
+    uint32_t idLen = (uint32_t)(strlen(idCStr) + 1);
+    uint32_t nSpecialSlots = derEntBlob ? 7U : (xmlEntBlob ? 5U : 0U);
+    uint32_t nCodeSlots = (codeLimit + 4095U) / 4096U;
+    uint32_t cdHeaderLen = 88U; // CodeDirectory version 0x20400
+    uint32_t cdHashOffset = cdHeaderLen + idLen + nSpecialSlots * 32U;
+    uint32_t cdLen = cdHashOffset + nCodeSlots * 32U;
+
+    uint32_t blobCount = 1U + (xmlEntBlob ? 1U : 0U) + (derEntBlob ? 1U : 0U);
+    uint32_t sbHeaderLen = 12U + blobCount * 8U;
+    uint32_t superBlobLen = sbHeaderLen + cdLen + (uint32_t)xmlEntBlob.length + (uint32_t)derEntBlob.length;
+
+    // 5. Update __LINKEDIT and LC_CODE_SIGNATURE BEFORE page hashing
+    bytes = (uint8_t *)data.mutableBytes;
+    struct segment_command_64 *linkedit = (struct segment_command_64 *)(bytes + linkeditLcOff);
+    struct linkedit_data_command *csLc = (struct linkedit_data_command *)(bytes + csLcOff);
+    csLc->dataoff = codeLimit;
+    csLc->datasize = superBlobLen;
+    uint64_t newLinkFileSize = ((uint64_t)codeLimit + superBlobLen) - linkedit->fileoff;
+    linkedit->filesize = newLinkFileSize;
+    uint64_t newLinkVmSize = (newLinkFileSize + 0x3FFFULL) & ~0x3FFFULL;
+    if (newLinkVmSize > linkedit->vmsize) {
+        linkedit->vmsize = newLinkVmSize;
+    }
+
+    // 6. Build ad-hoc SuperBlob (CS_ADHOC = 0x2, SHA-256)
+    NSMutableData *sbData = [NSMutableData dataWithLength:superBlobLen];
+    uint8_t *sb = (uint8_t *)sbData.mutableBytes;
+    yg_write_be32(sb + 0, 0xFADE0CC0U);
+    yg_write_be32(sb + 4, superBlobLen);
+    yg_write_be32(sb + 8, blobCount);
+
+    uint32_t idx = 0;
+    uint32_t curBlobOff = sbHeaderLen;
+    // Slot 0: CodeDirectory
+    yg_write_be32(sb + 12 + idx * 8, 0U);
+    yg_write_be32(sb + 12 + idx * 8 + 4, curBlobOff);
+    uint32_t cdOffInSb = curBlobOff;
+    curBlobOff += cdLen;
+    idx++;
+
+    uint32_t xmlOffInSb = 0;
+    if (xmlEntBlob) {
+        yg_write_be32(sb + 12 + idx * 8, 5U);
+        yg_write_be32(sb + 12 + idx * 8 + 4, curBlobOff);
+        xmlOffInSb = curBlobOff;
+        curBlobOff += (uint32_t)xmlEntBlob.length;
+        idx++;
+    }
+    uint32_t derOffInSb = 0;
+    if (derEntBlob) {
+        yg_write_be32(sb + 12 + idx * 8, 7U);
+        yg_write_be32(sb + 12 + idx * 8 + 4, curBlobOff);
+        derOffInSb = curBlobOff;
+        curBlobOff += (uint32_t)derEntBlob.length;
+        idx++;
+    }
+
+    uint8_t *cd = sb + cdOffInSb;
+    yg_write_be32(cd + 0, 0xFADE0C02U);   // CSMAGIC_CODEDIRECTORY
+    yg_write_be32(cd + 4, cdLen);
+    yg_write_be32(cd + 8, 0x00020400U);   // version 2.4 (execSeg)
+    yg_write_be32(cd + 12, 0x00000002U);  // CS_ADHOC
+    yg_write_be32(cd + 16, cdHashOffset);
+    yg_write_be32(cd + 20, cdHeaderLen);  // identOffset
+    yg_write_be32(cd + 24, nSpecialSlots);
+    yg_write_be32(cd + 28, nCodeSlots);
+    yg_write_be32(cd + 32, codeLimit);
+    cd[36] = 32;  // SHA-256 hashSize
+    cd[37] = 2;   // CS_HASHTYPE_SHA256
+    cd[38] = 0;   // platform
+    cd[39] = 12;  // 2^12 = 4096 pageSize
+    yg_write_be32(cd + 40, 0);
+    yg_write_be32(cd + 44, 0);
+    yg_write_be32(cd + 48, 0);
+    yg_write_be32(cd + 52, 0);
+    yg_write_be64(cd + 56, 0);
+    yg_write_be64(cd + 64, 0);
+    yg_write_be64(cd + 72, textFileSize);
+    yg_write_be64(cd + 80, 1ULL); // CS_EXECSEG_MAIN_BINARY
+    memcpy(cd + cdHeaderLen, idCStr, idLen);
+
+    if (xmlEntBlob) {
+        memcpy(sb + xmlOffInSb, xmlEntBlob.bytes, xmlEntBlob.length);
+        CC_SHA256(xmlEntBlob.bytes, (CC_LONG)xmlEntBlob.length, cd + cdHashOffset - 5U * 32U);
+    }
+    if (derEntBlob) {
+        memcpy(sb + derOffInSb, derEntBlob.bytes, derEntBlob.length);
+        CC_SHA256(derEntBlob.bytes, (CC_LONG)derEntBlob.length, cd + cdHashOffset - 7U * 32U);
+    }
+
+    for (uint32_t p = 0; p < nCodeSlots; p++) {
+        uint32_t pOff = p * 4096U;
+        uint32_t chunk = (codeLimit - pOff > 4096U) ? 4096U : (codeLimit - pOff);
+        CC_SHA256(bytes + pOff, (CC_LONG)chunk, cd + cdHashOffset + p * 32U);
+    }
+
+    [data appendData:sbData];
+
+    // 7. Atomically install preserving original uid/gid & 0755 permissions
+    NSString *tmpPath = [binPath stringByAppendingString:@".ygpatch"];
+    if (![data writeToFile:tmpPath atomically:NO]) {
+        if (errOut) *errOut = [NSString stringWithFormat:@"Failed writing %@", tmpPath];
+        return NO;
+    }
+    chown(tmpPath.UTF8String, st.st_uid, st.st_gid);
+    chmod(tmpPath.UTF8String, 0755);
+    if (rename(tmpPath.UTF8String, binPath.UTF8String) != 0) {
+        unlink(tmpPath.UTF8String);
+        if (errOut) *errOut = [NSString stringWithFormat:@"Failed replacing %@ (errno=%d)", binPath, errno];
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL patch_all_mobile_notes_binaries(NSString **errOut) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *targets = [NSMutableArray array];
+    if ([fm fileExistsAtPath:@"/Applications/MobileNotes.app/MobileNotes"]) {
+        [targets addObject:@"/Applications/MobileNotes.app/MobileNotes"];
+    }
+    NSString *appsRoot = @"/private/var/containers/Bundle/Application";
+    for (NSString *uuid in ([fm contentsOfDirectoryAtPath:appsRoot error:nil] ?: @[])) {
+        NSString *cand = [[appsRoot stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@"MobileNotes.app/MobileNotes"];
+        if ([fm fileExistsAtPath:cand]) {
+            [targets addObject:cand];
+        }
+    }
+    if (targets.count == 0) {
+        return YES; // Notes app not installed
+    }
+    run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"MobileNotes"]);
+    for (NSString *binPath in targets) {
+        NSString *bak = [binPath hasPrefix:@"/Applications/"]
+            ? @"/usr/local/share/backups/MobileNotes.orig"
+            : @"/usr/local/share/backups/MobileNotes.container.orig";
+        NSString *pErr = nil;
+        if (!inject_weak_dylib_and_adhoc_sign(binPath, @"/usr/lib/libn71m_notesfix.dylib", @"com.apple.mobilenotes", bak, &pErr)) {
+            if (errOut) *errOut = pErr ?: @"Failed patching MobileNotes";
+            return NO;
+        }
+    }
+    run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"MobileNotes"]);
+    return YES;
+}
+
+static BOOL is_allowed_ota_dst(NSString *dst) {
+    if (!dst.length || ![dst hasPrefix:@"/"] || [dst containsString:@".."]) return NO;
+    NSArray<NSString *> *prefixes = @[
+        @"/usr/local/libexec/",
+        @"/usr/lib/",
+        @"/Library/LaunchDaemons/",
+        @"/usr/local/share/yigitzra1n/",
+        @"/Applications/yigitzra1n.app/"
+    ];
+    for (NSString *pref in prefixes) {
+        if ([dst hasPrefix:pref]) return YES;
+    }
+    return NO;
+}
+
+static void save_installed_patches_updates(NSDictionary<NSString *, NSString *> *updates, NSString *toolVer) {
+    NSString *manifestPath = @"/usr/local/share/yigitzra1n/patches.json";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableDictionary *root = [NSMutableDictionary dictionary];
+    NSData *existing = [NSData dataWithContentsOfFile:manifestPath];
+    if (existing) {
+        id obj = [NSJSONSerialization JSONObjectWithData:existing options:NSJSONReadingMutableContainers error:nil];
+        if ([obj isKindOfClass:[NSMutableDictionary class]]) {
+            root = obj;
+        }
+    }
+    NSString *nowIso = utc_now_iso_str();
+    root[@"schema"] = @1;
+    if (toolVer.length) root[@"yigitzra1n_version"] = toolVer;
+    root[@"updated_at"] = nowIso;
+    NSMutableDictionary *pmap = [root[@"patches"] isKindOfClass:[NSMutableDictionary class]]
+        ? root[@"patches"]
+        : [NSMutableDictionary dictionary];
+    for (NSString *k in updates) {
+        pmap[k] = @{@"version": updates[k], @"updated_at": nowIso};
+    }
+    root[@"patches"] = pmap;
+    [fm createDirectoryAtPath:@"/usr/local/share/yigitzra1n" withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *outData = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingPrettyPrinted error:nil];
+    if (outData) {
+        NSString *tmpP = [manifestPath stringByAppendingString:@".new"];
+        if ([outData writeToFile:tmpP atomically:YES]) {
+            chown(tmpP.UTF8String, 0, 0);
+            chmod(tmpP.UTF8String, 0644);
+            rename(tmpP.UTF8String, manifestPath.UTF8String);
+        }
+    }
+}
+
+static int cmd_apply_ota_patch(NSString *zipPath, NSString *expectedSha, NSString *filterId) {
+    if (expectedSha.length == 64) {
+        NSString *got = sha256_file_hex(zipPath);
+        if (!got || ![got.lowercaseString isEqualToString:expectedSha.lowercaseString]) {
+            print_json(@{@"ok": @NO, @"error": @"OTA patch archive SHA-256 verification failed"});
+            return 1;
+        }
+    }
+    NSString *tmpDir = [NSString stringWithFormat:@"/tmp/yg_ota_%u", arc4random()];
+    NSString *errStr = nil;
+    if (!extract_zip_to_dir(zipPath, tmpDir, &errStr)) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": errStr ?: @"Failed to extract OTA patch archive"});
+        return 1;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSData *mData = [NSData dataWithContentsOfFile:[tmpDir stringByAppendingPathComponent:@"manifest.json"]];
+    if (!mData) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": @"OTA archive missing manifest.json"});
+        return 1;
+    }
+    id mObj = [NSJSONSerialization JSONObjectWithData:mData options:0 error:nil];
+    if (![mObj isKindOfClass:[NSDictionary class]] || ![mObj[@"patches"] isKindOfClass:[NSArray class]]) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        print_json(@{@"ok": @NO, @"error": @"Invalid OTA manifest.json"});
+        return 1;
+    }
+
+    NSDictionary *installed = read_installed_patches();
+    NSArray<NSDictionary *> *patches = mObj[@"patches"];
+    NSString *toolVer = [mObj[@"yigitzra1n_version"] isKindOfClass:[NSString class]] ? mObj[@"yigitzra1n_version"] : @"3.0";
+    BOOL forceAll = [filterId isEqualToString:@"force-all"];
+    BOOL applyAll = (forceAll || !filterId.length || [filterId isEqualToString:@"all"]);
+
+    ensure_rootfs_rw();
+
+    NSMutableArray<NSString *> *appliedIds = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *manifestUpdates = [NSMutableDictionary dictionary];
+    BOOL needsRespring = NO;
+    BOOL needsReboot = NO;
+
+    for (NSDictionary *p in patches) {
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *pid = [p[@"id"] isKindOfClass:[NSString class]] ? p[@"id"] : @"";
+        NSString *pver = [p[@"version"] isKindOfClass:[NSString class]] ? p[@"version"] : @"";
+        if (!pid.length || !pver.length) continue;
+
+        if (!applyAll && ![pid isEqualToString:filterId]) continue;
+        if (applyAll && !forceAll) {
+            NSString *curVer = installed[pid];
+            if (curVer.length && compare_dot_versions(curVer, pver) >= 0) continue;
+        }
+
+        NSArray<NSDictionary *> *files = [p[@"files"] isKindOfClass:[NSArray class]] ? p[@"files"] : @[];
+        for (NSDictionary *f in files) {
+            NSString *srcRel = [f[@"src"] isKindOfClass:[NSString class]] ? f[@"src"] : @"";
+            NSString *dstPath = [f[@"dst"] isKindOfClass:[NSString class]] ? f[@"dst"] : @"";
+            NSString *fsha = [f[@"sha256"] isKindOfClass:[NSString class]] ? f[@"sha256"] : @"";
+            NSString *modeStr = [f[@"mode"] isKindOfClass:[NSString class]] ? f[@"mode"] : @"0755";
+            if (!srcRel.length || [srcRel containsString:@".."] || !is_allowed_ota_dst(dstPath)) {
+                [fm removeItemAtPath:tmpDir error:nil];
+                print_json(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"Disallowed OTA file path in %@", pid]});
+                return 1;
+            }
+            NSString *srcFull = [tmpDir stringByAppendingPathComponent:srcRel];
+            if (![fm fileExistsAtPath:srcFull]) {
+                [fm removeItemAtPath:tmpDir error:nil];
+                print_json(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"Missing file %@ in OTA archive", srcRel]});
+                return 1;
+            }
+            if (fsha.length == 64) {
+                NSString *gotSha = sha256_file_hex(srcFull);
+                if (!gotSha || ![gotSha.lowercaseString isEqualToString:fsha.lowercaseString]) {
+                    [fm removeItemAtPath:tmpDir error:nil];
+                    print_json(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"SHA-256 mismatch for %@", dstPath.lastPathComponent]});
+                    return 1;
+                }
+            }
+            NSString *parentDir = [dstPath stringByDeletingLastPathComponent];
+            [fm createDirectoryAtPath:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *tmpDst = [dstPath stringByAppendingString:@".ygnew"];
+            [fm removeItemAtPath:tmpDst error:nil];
+            if (![fm copyItemAtPath:srcFull toPath:tmpDst error:nil]) {
+                [fm removeItemAtPath:tmpDir error:nil];
+                print_json(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"Failed staging %@", dstPath]});
+                return 1;
+            }
+            mode_t mode = (mode_t)strtoul(modeStr.UTF8String, NULL, 8);
+            if (mode == 0) mode = 0755;
+            chown(tmpDst.UTF8String, 0, 0);
+            chmod(tmpDst.UTF8String, mode);
+            if (rename(tmpDst.UTF8String, dstPath.UTF8String) != 0) {
+                [fm removeItemAtPath:tmpDst error:nil];
+                [fm removeItemAtPath:tmpDir error:nil];
+                print_json(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"Failed installing %@", dstPath]});
+                return 1;
+            }
+        }
+
+        NSArray<NSString *> *actions = [p[@"actions"] isKindOfClass:[NSArray class]] ? p[@"actions"] : @[];
+        for (NSString *act in actions) {
+            if ([act isEqualToString:@"reload_sn2400"]) {
+                run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"sn2400_charger_daemon"]);
+                if ([fm fileExistsAtPath:@"/Library/LaunchDaemons/com.yigitzra1n.sn2400charger.plist"]) {
+                    run_tool(@"/bin/launchctl", @[@"load", @"-w", @"/Library/LaunchDaemons/com.yigitzra1n.sn2400charger.plist"]);
+                }
+            } else if ([act isEqualToString:@"kill_photos_poster"]) {
+                run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"PhotosPosterProvider", @"PosterBoard"]);
+            } else if ([act isEqualToString:@"restore_thermal_defaults"]) {
+                apply_thermal_throttling(NO);
+            } else if ([act isEqualToString:@"repair_dpkg"]) {
+                for (NSString *sub in @[@"/var/jb/var/lib/dpkg/updates", @"/var/jb/var/lib/dpkg/triggers", @"/var/jb/var/lib/dpkg/info"]) {
+                    [fm createDirectoryAtPath:sub withIntermediateDirectories:YES attributes:nil error:nil];
+                }
+                if (access("/var/jb/usr/bin/dpkg", X_OK) == 0) {
+                    run_tool(@"/var/jb/usr/bin/dpkg", @[@"--configure", @"-a"]);
+                }
+            } else if ([act isEqualToString:@"patch_mobile_notes"]) {
+                NSString *notesErr = nil;
+                if (!patch_all_mobile_notes_binaries(&notesErr)) {
+                    [fm removeItemAtPath:tmpDir error:nil];
+                    print_json(@{@"ok": @NO, @"error": notesErr ?: @"Failed patching MobileNotes"});
+                    return 1;
+                }
+            } else if ([act isEqualToString:@"activate_ellekit"]) {
+                if (access("/private/var/jb/.yigitzra1n_safe_mode", F_OK) != 0 &&
+                    access("/var/jb/usr/libexec/ellekit/loader", X_OK) == 0) {
+                    if (run_tool(@"/var/jb/usr/libexec/ellekit/loader", @[]) == 0) {
+                        int fd = open("/var/run/yigitzra1n_ellekit.loaded", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                        if (fd >= 0) close(fd);
+                        NSString *ldDir = @"/var/jb/Library/LaunchDaemons";
+                        for (NSString *it in ([fm contentsOfDirectoryAtPath:ldDir error:nil] ?: @[])) {
+                            if ([it hasPrefix:@"."] || ![it hasSuffix:@".plist"]) continue;
+                            run_tool(@"/bin/launchctl", @[@"load", @"-w", [ldDir stringByAppendingPathComponent:it]]);
+                        }
+                        needsRespring = YES;
+                    }
+                }
+            } else if ([act isEqualToString:@"reload_healthd"]) {
+                run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"Health", @"healthappd", @"healthd"]);
+            } else if ([act isEqualToString:@"respring"]) {
+                needsRespring = YES;
+            }
+        }
+        if ([p[@"requires_respring"] boolValue]) needsRespring = YES;
+        if ([p[@"requires_reboot"] boolValue]) needsReboot = YES;
+
+        [appliedIds addObject:pid];
+        manifestUpdates[pid] = pver;
+    }
+
+    if (manifestUpdates.count > 0) {
+        save_installed_patches_updates(manifestUpdates, toolVer);
+    }
+    [fm removeItemAtPath:tmpDir error:nil];
+    sync();
+
+    print_json(@{
+        @"ok": @YES,
+        @"applied": appliedIds,
+        @"needs_respring": @(needsRespring),
+        @"needs_reboot": @(needsReboot),
+        @"installed_patches": read_installed_patches()
+    });
+    return 0;
+}
+
+static int cmd_relaunch(void) {
+    print_json(@{@"ok": @YES});
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        usleep(300000);
+        run_tool(@"/var/jb/usr/bin/killall", @[@"-9", @"yigitzra1n"]);
+        usleep(350000);
+        if (access("/var/jb/usr/bin/uiopen", X_OK) == 0) {
+            run_tool(@"/var/jb/usr/bin/uiopen", @[@"--bundleid", @"com.yigitzra1n.app"]);
+        } else {
+            dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_LAZY);
+            Class wsCls = objc_getClass("LSApplicationWorkspace");
+            if (wsCls) {
+                id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
+                if (ws) {
+                    ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"), @"com.yigitzra1n.app");
+                }
+            }
+        }
+        _exit(0);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) {
+            fprintf(stderr, "Usage: yigitzra1n-helper <status|apply|reset-all|install-tendies|delete-descriptor|reset-posterboard|respring|self-update|relaunch>\n");
+            return 2;
+        }
+        if (geteuid() != 0) {
+            return escalate_via_gmr(argc, argv);
+        }
+
+        NSString *cmd = [NSString stringWithUTF8String:argv[1]];
+        if ([cmd isEqualToString:@"status"]) {
+            return cmd_status();
+        } else if ([cmd isEqualToString:@"apply"] && argc >= 3) {
+            return cmd_apply([NSString stringWithUTF8String:argv[2]]);
+        } else if ([cmd isEqualToString:@"boot-reapply"]) {
+            return cmd_boot_reapply();
+        } else if ([cmd isEqualToString:@"reset-all"]) {
+            return cmd_reset_all();
+        } else if ([cmd isEqualToString:@"install-tendies"] && argc >= 3) {
+            BOOL allowUnsafe = (argc >= 4 && strcmp(argv[3], "1") == 0);
+            return cmd_install_tendies([NSString stringWithUTF8String:argv[2]], allowUnsafe);
+        } else if ([cmd isEqualToString:@"delete-descriptor"] && argc >= 4) {
+            return cmd_delete_descriptor([NSString stringWithUTF8String:argv[2]], [NSString stringWithUTF8String:argv[3]]);
+        } else if ([cmd isEqualToString:@"reset-posterboard"] && argc >= 3) {
+            return cmd_reset_posterboard([NSString stringWithUTF8String:argv[2]]);
+        } else if ([cmd isEqualToString:@"respring"]) {
+            BOOL withBB = (argc >= 3 && strcmp(argv[2], "backboard") == 0);
+            return cmd_respring(withBB);
+        } else if ([cmd isEqualToString:@"self-update"] && argc >= 3) {
+            NSString *sha = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : @"";
+            return cmd_self_update([NSString stringWithUTF8String:argv[2]], sha);
+        } else if ([cmd isEqualToString:@"crash-logs"]) {
+            return cmd_crash_logs();
+        } else if ([cmd isEqualToString:@"read-crash-log"] && argc >= 3) {
+            return cmd_read_crash_log([NSString stringWithUTF8String:argv[2]]);
+        } else if ([cmd isEqualToString:@"apply-ota-patch"] && argc >= 3) {
+            NSString *sha = (argc >= 4) ? [NSString stringWithUTF8String:argv[3]] : @"";
+            NSString *fid = (argc >= 5) ? [NSString stringWithUTF8String:argv[4]] : @"all";
+            return cmd_apply_ota_patch([NSString stringWithUTF8String:argv[2]], sha, fid);
+        } else if ([cmd isEqualToString:@"relaunch"]) {
+            return cmd_relaunch();
+        }
+        print_json(@{@"ok": @NO, @"error": @"Unknown helper command"});
+        return 2;
+    }
+}

@@ -1,0 +1,1451 @@
+From e6a5b048c0b142f340fcc2153d7c9622a296de8b Mon Sep 17 00:00:00 2001
+From: port-bot <port@local>
+Date: Sun, 6 Dec 2026 19:18:03 +0800
+Subject: [PATCH] Add N71 (iPhone 6s) profile scaffold, capability gates and
+ port audit
+
+---
+ README.md                          |  29 +++++
+ docs/PORT_N71.md                   | 180 +++++++++++++++++++++++++++++
+ profiles/kernel-reference.n71.json |  15 +++
+ profiles/kernel-stages.n71.json    |   7 ++
+ profiles/n71-20b82.json            | 129 +++++++++++++++++++++
+ profiles/sources.n71.json          |  68 +++++++++++
+ src/iphone7_port/cli.py            |  40 ++++++-
+ src/iphone7_port/confirm.py        |  20 +++-
+ src/iphone7_port/core.py           |  55 ++++++++-
+ src/iphone7_port/device.py         |   9 +-
+ src/iphone7_port/firmware.py       |   4 +-
+ src/iphone7_port/install_media.py  |  11 +-
+ src/iphone7_port/kernel.py         |  27 +++--
+ src/iphone7_port/kernel_chain.py   |  41 ++++---
+ src/iphone7_port/port_audit.py     | 129 +++++++++++++++++++++
+ src/iphone7_port/sshrd.py          |  20 ++--
+ tests/test_profile_n71.py          |  88 ++++++++++++++
+ tools/ipsw_manifest.py             | 146 +++++++++++++++++++++++
+ 18 files changed, 960 insertions(+), 58 deletions(-)
+ create mode 100644 docs/PORT_N71.md
+ create mode 100644 profiles/kernel-reference.n71.json
+ create mode 100644 profiles/kernel-stages.n71.json
+ create mode 100644 profiles/n71-20b82.json
+ create mode 100644 profiles/sources.n71.json
+ create mode 100644 src/iphone7_port/port_audit.py
+ create mode 100644 tests/test_profile_n71.py
+ create mode 100644 tools/ipsw_manifest.py
+
+diff --git a/README.md b/README.md
+index 33eed77..16ea689 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,7 @@ See [release preparation](docs/RELEASING.md) for remaining release qualification
+ 
+ ## Contents
+ 
++- [Multi-device profiles](#multi-device-profiles)
+ - [Supported configuration](#supported-configuration)
+ - [Feature status and limitations](#what-works-and-what-does-not)
+ - [Disclaimer and responsibility](#disclaimer-and-responsibility)
+@@ -51,6 +52,34 @@ See [release preparation](docs/RELEASING.md) for remaining release qualification
+ - [Development and release preparation](#development-testing-and-release-preparation)
+ - [Credits and licensing](#credits-and-licensing)
+ 
++## Multi-device profiles
++
++The tool selects a device profile with `--profile` (or `SEVENUP_PROFILE`).
++Two profiles ship today:
++
++| Profile | Device | State |
++| --- | --- | --- |
++| `d10-20b82.json` (default) | iPhone 7 Global / iPhone9,1 / A10 | The released workflow documented below |
++| `n71-20b82.json` | iPhone 6s / iPhone8,1 / A9 | **Scaffold**: inputs, role mapping and safety gates only |
++
++The N71 profile can verify firmware, resolve profile-local kernel roles and audit
++gaps, but every device-changing capability is switched off until A9 ABI data
++exists:
++
++```sh
++./run.sh --profile n71-20b82.json port-audit
++```
++
++That command never touches a phone. It lists pinned inputs, missing bootstrap
++assets, missing ABI profiles and the ordered blocker list. See
++[PORT_N71.md](docs/PORT_N71.md) for the engineering runbook and the verified
++firmware facts (iPhone 6s 15.8.8 / 19H422, 15.6 / 19G71, and the iPad6,11
++identity that shares the existing 16.1 iPad asset).
++
++Do not treat the N71 profile as an installable iOS 16 upgrade. Commands such as
++`kernel-build`, `install`, `build` and `boot` exit with an explicit refusal under
++that profile.
++
+ ## Supported configuration
+ 
+ | Component | Required configuration |
+diff --git a/docs/PORT_N71.md b/docs/PORT_N71.md
+new file mode 100644
+index 0000000..af3415f
+--- /dev/null
++++ b/docs/PORT_N71.md
+@@ -0,0 +1,180 @@
++# Porting SevenUP to iPhone 6s (N71, A9) — engineering runbook
++
++Status: **scaffold only**. `profiles/n71-20b82.json` makes the project able to
++describe an N71 device, verify its inputs and audit the gaps. Every
++device-changing command stays disabled until the blockers below are cleared, so
++this profile cannot brick a phone by accident.
++
++Read this before touching the source tree. It assumes you have already read the
++D10 [README](../README.md), [KERNEL.md](KERNEL.md) and [INSTALL.md](INSTALL.md).
++
++## 1. What is already verified
++
++Facts below were checked on 2026-12-06 against `api.ipsw.me` and by reading each
++IPSW `BuildManifest.plist` over HTTP range requests. They are not assumptions.
++
++| Item | Result |
++| --- | --- |
++| iPhone 6s product type | `iPhone8,1`, CPID `0x8000`, SoC `s8000` (A9) |
++| 6s board configs | `n71ap` (Samsung A9) and `n71map` (TSMC A9) — both in one IPSW |
++| 6s last firmware | iOS 15.8.8 / `19H422`, still signed for restore at the time of writing |
++| 6s bootstrap firmware | iOS 15.6 / `19G71`, `n71ap` identity present, `kernelcache.release.n71` |
++| iOS 16.1 target donor | iPadOS 16.1 / `20B82` contains `j71sap` (iPad6,11, A9) |
++| Target asset reuse | That iPad IPSW is the **same file** the D10 project already pins (`iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw`, MD5 `88f84390…`) |
++| iPad6,11 16.1 components | `kernelcache.release.ipad6f`, `DeviceTree.j71sap`, `Cryptex1,SystemOS`, `Cryptex1,AppOS` all present |
++
++Practical consequence: the 5.4 GiB 16.1 iPad download is not duplicated. The A9
++16.1 kernel, DeviceTree and rootfs all come out of a file the project already
++uses; only the 6s 15.6/15.8.8 IPSWs are new downloads.
++
++Reproduce the verification without downloading a full IPSW:
++
++```sh
++python3 tools/ipsw_manifest.py <ipsw-url> --device-class j71sap --list-components
++python3 tools/ipsw_manifest.py <ipsw-url> --device-class n71map
++```
++
++The tool reads only the ZIP64 tail, central directory and `BuildManifest.plist`
++over HTTP range requests and prints the manifest SHA256.
++
++## 2. Why N71 is not a profile rename
++
++D10 (iPhone 7) and N71 (iPhone 6s) differ in more than a model string.
++
++| Subsystem | iPhone 7 / D10 (A10) | iPhone 6s / N71 (A9) | Porting impact |
++| --- | --- | --- | --- |
++| SoC | `t8010`, 2×Hurricane + 2×Zephyr | `s8000`, 2×Twister | Every kext ABI, class layout and relocation differs |
++| GPU | PowerVR GT7600 Plus | PowerVR GT7600 | GPU kext + user-space driver pair must match A9 |
++| Display | 1334×750, different PMU/backlight path | 1334×750, N71 panel timings, 3D Touch stack | SevenUP's `ChestnutDisplayPMU`/`CH2` stages do not transfer |
++| Home button | Solid-state, Taptic Engine | Mechanical with 1st-gen Touch ID | SevenUP disables the button; 6s keeps a working mechanical button but loses 3D Touch |
++| Battery/charger | SN2400 fuel gauge | Different gauge/charger topology | `BT1` battery transplant must be rebuilt, not retargeted |
++| Baseband | MDM9645 / Intel XMM7360 variants | Qualcomm MDM9635M only | No iOS 16 firmware exists for MDM9635; cellular is a dead end |
++| SEP | A10 SEP, 15.8.x | A9 SEP, 15.8.x | Same partial-SEP outcome, worse protocol gap |
++| Bootrom | checkm8 | checkm8 | Same exploit path — this is the one thing that carries over |
++
++`kernel-stages.json` is a chain of 28 SHA256 checkpoints produced from A10
++bytes. None of those intermediate kernels exist on A9. The chain is not
++"portable"; it is a worked example of the *method*.
++
++## 3. Target architecture
++
++The D10 model still applies, with different inputs:
++
++```
++iPhone6s 15.6 / 19G71 (bootstrap)     -> SSHRD-patched donor kernel + iBSS/iBEC/DTB
++iPad6,11 16.1 / 20B82 (target)        -> A9 16.1 kernelcache, DeviceTree schema, rootfs, Cryptex
++iPhone10,1 16.1 / 20B82 (donor)       -> iPhone-form resources for rootfs compatibility files
++iPhone6s 15.8.8 / 19H422 (stock)      -> SEP IM4G, IM4M, stock hardware resources, APFS layout
++live iPhone8,1                         -> ECID, AP ticket, N71AP/N71mAP DeviceTree choice
++```
++
++Role mapping is profile-driven:
++
++```json
++"roles": {"bootstrap": "iphone6s_bootstrap", "target": "ipad5_target", "donor": "iphone8_donor"}
++```
++
++`Project.role()` resolves these names; `Project.kernel_input()` keeps each
++profile's intermediate kernels in a separate `work/kernel-inputs/<role>/`
++directory so an A9 experiment can never reuse A10 bytes.
++
++## 4. Work breakdown
++
++Each item maps to code that exists today and must be forked, not edited in place,
++because the D10 versions are hash-locked to shipped behaviour.
++
++| # | Work item | D10 reference | What N71 needs |
++| --- | --- | --- | --- |
++| 1 | Base kernel patches | `kernel_base.py` | Same intent, new instruction offsets; derive from A9 kernel + A9 bootstrap diff |
++| 2 | Display / backlight / PMU | `kernel_chestnut.py`, `kernel_ch2.py` | New panel timings, brightness table, N71 PMU node bindings |
++| 3 | Power / charger / battery | `kernel_d2333.py`, `kernel_battery.py` | New gauge driver transplant; measure idle drain from zero |
++| 4 | Generic kext transplant engine | `kernel_transplant.py` | Reusable as-is; the *inputs* and ABI plans are new |
++| 5 | Audio codec / virtual MCA | `kernel_transplant.py` + `kernel_vmca.py` | A9 codec is CS35L26-class but the layout differs; new ABI JSON |
++| 6 | AOP completion | `kernel_aop.py` | A9 AOP firmware differs; new slot map |
++| 7 | Maggie (SEP request bridge) | `kernel_maggie.py` | New SEP command compatibility layer against 15.8.x SEPOS |
++| 8 | AK1 / AK2 | `kernel_ak1.py`, `kernel_ak2.py` | Re-derive from A9 binaries |
++| 9 | Microphone / codec switch | `kernel_microphone.py` | New ABI profiles (`microphone-abi`, `microphone-switch-abi`) |
++| 10 | Panic renderer / MC2D | `kernel_panic.py`, `kernel_mc2.py` | Re-anchor to A9 symbols |
++| 11 | UART / Homer | `kernel_uart*.py`, `kernel_homer_consumer.py` | New UART base and event consumer ABI |
++| 12 | Home button records | `kernel_home_records.py` | N71 mechanical button semantics; likely simpler than D10 |
++| 13 | Rootfs compatibility files | `profiles/rootfs-recipes.json` (667 files) | Recount from iPad6,11 + iPhone10,1 + 6s stock; expect a similar order of magnitude |
++| 14 | DeviceTree | `profiles/stock-resources.json` | Hybrid DTB: 16.1 `j71sap` schema + N71 nodes |
++| 15 | Bootstrap preset | `resources/sshrd/0x8010.shsh` | A9 `0x8000` AP ticket preset captured from the device |
++| 16 | Install layout | `install.py` | Volume roles and APFS layout are 6s-specific; `hw.machine` check must accept `iPhone8,1` |
++
++The scaffold already declares the ABI files that must exist before work item 2–10
++can run (`required_abi_profiles` in the profile). `port-audit` prints them as
++MISSING until they are produced.
++
++## 5. Blockers, in order of severity
++
++1. **ABI derivation (blocker).** Without A9 class layouts, no transplant stage can
++   produce a bootable kernel. This is the bulk of the work.
++2. **DeviceTree (blocker).** No Apple 16.x N71 DTB exists. A 15.8.8 DTB is too old
++   for the 16.1 kernel's property expectations; a hybrid must be validated node by
++   node, starting with `chosen`, `memory`, `arm-io`, display, PMU and PCIe.
++3. **SEP (blocker, accepted limitation).** Only the 15.8.x A9 SEP can run. Expect
++   no passcode, unreliable Touch ID unlock, no VPN local auth.
++4. **Bootstrap ticket (blocker).** `0x8000.shsh` must come from the target device;
++   it cannot be generated offline.
++5. **Baseband (unsupported).** MDM9635M has no iOS 16 firmware. Treat the device as
++   Wi-Fi-only and say so up front.
++6. **Display/touch/camera/power (high).** Each is a subsystem port with its own
++   acceptance test; expect weeks each.
++7. **iPad UI on 4.7-inch panel (medium).** Device idiom, asset catalog and
++   SpringBoard layout overrides.
++
++## 6. Bring-up order (do not skip)
++
++1. **Host-only:** `./run.sh --profile n71-20b82.json port-audit` → all inputs
++   present, gaps understood.
++2. **Bootstrap only:** build a 15.6 N71 SSHRD and reach a shell. This proves the
++   checkm8 path, USB, and DTB/iBSS/iBEC pairing before any 16.1 byte is involved.
++3. **Kernel handoff:** boot pwned iBoot with the 16.1 A9 kernelcache and the stock
++   15.8.8 DTB, `rd=md0`, verbose. Success = kernel messages on screen or UART.
++   Kernel panic is expected; capture the panic string.
++4. **Hybrid DTB:** iterate until the kernel enumerates CPU, memory, PMU and PCIe.
++5. **Ramdisk:** 16.1 SSHRD with N71 device tree. Mount `/mnt1` read-only, do not
++   create volumes yet.
++6. **Rootfs:** invert an iPad6,11 16.1 rootfs into a spare volume, install Cryptex,
++   apply compatibility files. Boot with `rd=disk1s8`.
++7. **SpringBoard:** fix idiom/scale, then enable AssistiveTouch as the fallback
++   input path while 3D Touch and Touch ID are sorted out.
++8. **Hardware matrix:** display, touch, audio, Wi-Fi/BT, camera stills, sensors,
++   standby drain — record each as pass/fail per device, never per family.
++
++Any step that fails must stop the run; SevenUP's failure rules apply unchanged
++(no guessed Preboot hash, no mismatched build, no forced kernel hash bypass).
++
++## 7. Acceptance criteria for a first public claim
++
++- Reproducible from a fresh 15.8.8 restore on a second physical 6s, not the dev unit.
++- Full verbose boot log archived, kernel hash chain locked, no manual patching.
++- Documented per-unit results for: display, touch, Wi-Fi, BT, speaker, mic, camera
++  preview, still capture, standby drain over 8 hours.
++- Explicit statement that passcode, Touch ID unlock, VPN, cellular and camera video
++  do not work.
++- Recovery path verified: DFU restore back to 15.8.8 after a failed boot.
++
++## 8. Effort estimate
++
++| Phase | Optimistic | Realistic |
++| --- | --- | --- |
++| Inputs + ABI extraction tooling | 2 weeks | 4 weeks |
++| Kernel bring-up to verbose boot | 3 weeks | 8 weeks |
++| Ramdisk + rootfs to SpringBoard | 3 weeks | 10 weeks |
++| Driver matrix to "usable spare phone" | 4 weeks | 12+ weeks |
++
++Single experienced developer, full-time. The D10 project took its author from
++November 2026 to a first boot with a same-SoC donor; N71 starts one generation
++further away, on a device Apple never shipped iOS 16 for.
++
++## 9. Honest recommendation
++
++If the goal is "run iOS 16 on an old iPhone", buy a Global iPhone 7 and use the
++D10 project as designed. If the goal is the research itself, N71 is a legitimate
++but expensive target — and the first three months are ABI archaeology, not
++flashing.
++
++If the goal is "a nicer 6s", stay on 15.8.x with TrollStore/palera1n and skip this
++entire document.
+diff --git a/profiles/kernel-reference.n71.json b/profiles/kernel-reference.n71.json
+new file mode 100644
+index 0000000..23be6f8
+--- /dev/null
++++ b/profiles/kernel-reference.n71.json
+@@ -0,0 +1,15 @@
++{
++  "schema": 1,
++  "variant": "n71-scaffold-unanalysed",
++  "analysis_complete": false,
++  "note": "No A9 kernel bytes have been analysed for this profile. Every hash below must be produced from the pinned iPhone8,1 15.6 / iPad6,11 16.1 / iPhone10,1 16.1 inputs on a macOS host before kernel stages can be enabled. Do not invent values.",
++  "image_md5": null,
++  "image_sha256": null,
++  "image_size": null,
++  "raw_sha256": null,
++  "raw_size": null,
++  "release_ready_clean_rebuilder": false,
++  "research_input_raw_sha256": {},
++  "input_recipes": {},
++  "im4p_sha256": null
++}
+diff --git a/profiles/kernel-stages.n71.json b/profiles/kernel-stages.n71.json
+new file mode 100644
+index 0000000..0ab5d2c
+--- /dev/null
++++ b/profiles/kernel-stages.n71.json
+@@ -0,0 +1,7 @@
++{
++  "schema": 1,
++  "target": "N71-pending",
++  "analysis_complete": false,
++  "note": "The D10 chain in kernel-stages.json is a hash-locked sequence of A10 binaries. An N71 chain must be built independently: start from the A9 16.1 target kernel, apply reviewed patches, and record an input/output SHA256 checkpoint for every stage. Stage identifiers may be reused, but their hashes and code cannot.",
++  "stages": []
++}
+diff --git a/profiles/n71-20b82.json b/profiles/n71-20b82.json
+new file mode 100644
+index 0000000..8b08df0
+--- /dev/null
++++ b/profiles/n71-20b82.json
+@@ -0,0 +1,129 @@
++{
++  "schema": 2,
++  "name": "iPhone 6s / N71 / iOS 16.1 20B82 (port scaffold)",
++  "status": "scaffold",
++  "port_ready": false,
++  "port_blocker": "A9/N71 ABI metadata has not been derived from the pinned binaries. Only host-side source verification and this audit are enabled.",
++  "device": {
++    "product": "iPhone8,1",
++    "model": "n71ap",
++    "models": ["n71ap", "n71map"],
++    "cpid": "0x8000",
++    "soc": "A9 / s8000",
++    "board": "N71AP (Samsung A9) / N71mAP (TSMC A9)",
++    "note": "Both A9 variants share iPhone8,1; the DeviceTree differs (n71ap vs n71map) and must be selected from the live device."
++  },
++  "stock": {
++    "version": "15.8.8",
++    "build": "19H422"
++  },
++  "bootstrap": {
++    "role": "iphone6s_bootstrap",
++    "version": "15.6",
++    "build": "19G71",
++    "model": "n71ap"
++  },
++  "target": {
++    "role": "ipad5_target",
++    "version": "16.1",
++    "build": "20B82",
++    "resource_product": "iPad6,11",
++    "resource_model": "j71sap"
++  },
++  "roles": {
++    "bootstrap": "iphone6s_bootstrap",
++    "target": "ipad5_target",
++    "donor": "iphone8_donor"
++  },
++  "sources_file": "profiles/sources.n71.json",
++  "kernel_reference": "profiles/kernel-reference.n71.json",
++  "kernel_stages": "profiles/kernel-stages.n71.json",
++  "capabilities": {
++    "device_query": false,
++    "kernel_stages": false,
++    "install_media": false,
++    "rootfs_patches": false,
++    "device_install": false
++  },
++  "required_assets": ["resources/sshrd/0x8000.shsh"],
++  "required_abi_profiles": [
++    "profiles/n71-maggie-abi.json",
++    "profiles/n71-homer-uart-abi.json",
++    "profiles/n71-microphone-abi.json",
++    "profiles/n71-d2333-bindings.json",
++    "profiles/n71-virtualmca-bindings.json",
++    "profiles/n71-battery-bindings.json"
++  ],
++  "ramdisk_boot_args": "rd=md0 debug=0x2014e cs_enforcement_disable=1 panic-wait-forever=1 -v keepsyms=1 panic=0 wdt=-1",
++  "system_boot_args": "rd=disk1s8 debug=0x2014e cs_enforcement_disable=1 panic-wait-forever=1 -v keepsyms=1 panic=0 wdt=-1",
++  "port_gaps": [
++    {
++      "id": "abi",
++      "severity": "blocker",
++      "summary": "A9/N71 ABI data does not exist yet",
++      "detail": "SevenUP's maggie/homer/microphone/d2333/virtualmca/battery ABI profiles are transcribed from D10 (A10) drivers. Every class size, vtable slot and relocation must be re-derived from an A9 donor before any stage can run."
++    },
++    {
++      "id": "kernel-stages",
++      "severity": "blocker",
++      "summary": "The 28-stage kernel chain is hash-locked to D10 inputs",
++      "detail": "profiles/kernel-stages.json pins raw SHA256 checkpoints produced from the D10 15.6 bootstrap, j71bap 16.1 target and d20ap 16.1 donor. None of those bytes exist on A9; the chain must be rebuilt from scratch and re-locked."
++    },
++    {
++      "id": "devicetree",
++      "severity": "blocker",
++      "summary": "No iOS 16 DeviceTree exists for N71",
++      "detail": "The 15.8.8 DeviceTree.n71ap predates the 16.1 kernel's expected property set, and no Apple 16.x N71 DTB exists. A hybrid DTB (16.1 j71sap schema + N71 nodes) must be assembled and validated node by node."
++    },
++    {
++      "id": "sep",
++      "severity": "blocker",
++      "summary": "SEP can only be the 15.8.x A9 SEP",
++      "detail": "SEP firmware is personalised per board and cannot be borrowed from iPad6,11. Running a 16.1 kernel against 15.8.x SEPOS reproduces SevenUP's partial-SEP state at best: no passcode, no reliable Touch ID unlock, no VPN local auth. Accept a device without a passcode."
++    },
++    {
++      "id": "baseband",
++      "severity": "unsupported",
++      "summary": "Cellular is expected to stay dead",
++      "detail": "iPhone 6s uses Qualcomm MDM9635M; iOS 16 ships no matching baseband firmware and the 16.x PCIe/baseband stack does not pair with 15.x firmware. Plan for a Wi-Fi-only device; do not promise calls or SMS."
++    },
++    {
++      "id": "display",
++      "severity": "high",
++      "summary": "Display/touch/backlight stack must be rewritten",
++      "detail": "iPad6,11 drives a 2048x1536 panel through a different PMU/backlight path. N71 needs its own panel timings, brightness curve, Multitouch controller firmware and 3D Touch handling (iOS 16 has no 3D Touch UI left)."
++    },
++    {
++      "id": "camera",
++      "severity": "high",
++      "summary": "Camera ISP and AVE are unproven on A9 under 16.1",
++      "detail": "SevenUP never got AVE video encoding working on A10. Treat still capture as the only realistic target and video recording as out of scope."
++    },
++    {
++      "id": "power",
++      "severity": "high",
++      "summary": "PMU/charger/battery binding for N71 is missing",
++      "detail": "The SN2400 battery transplant and Chestnut display PMU stages target D10 hardware. N71 uses a different PMU/charger topology; standby drain must be re-measured from zero."
++    },
++    {
++      "id": "ui",
++      "severity": "medium",
++      "summary": "iPad rootfs on a 4.7-inch 750x1334 panel",
++      "detail": "The iPad6,11 rootfs runs iPhone apps only after device-idiom and asset-catalog overrides; SpringBoard layout, safe areas and scale factor must be forced to iPhone class."
++    },
++    {
++      "id": "assets",
++      "severity": "blocker",
++      "summary": "The A10 bootstrap ticket is hard-coded",
++      "detail": "resources/sshrd/0x8010.shsh is an A10 AP ticket preset. An A9 run needs a 0x8000 preset captured from the target device; it cannot be generated offline."
++    }
++  ],
++  "known_limitations": [
++    "Scaffold only: no A9/N71 stage has been validated on hardware. Device-changing commands are disabled by capability gates.",
++    "A full port needs a fresh iPhone 6s on 15.8.8, the three pinned IPSWs, an Apple Silicon Mac and months of ABI work.",
++    "If a port is ever completed, expect no passcode, no reliable Touch ID unlock, no VPN configuration and no cellular.",
++    "Data loss, hangs, boot failure and a full restore are expected during development. Use a spare device with no important data.",
++    "A computer-assisted DFU boot is required after every restart or power loss.",
++    "Do not treat this profile as an installable iOS 16 upgrade for iPhone 6s."
++  ]
++}
+diff --git a/profiles/sources.n71.json b/profiles/sources.n71.json
+new file mode 100644
+index 0000000..66f3786
+--- /dev/null
++++ b/profiles/sources.n71.json
+@@ -0,0 +1,68 @@
++{
++  "schema": 1,
++  "retrieved": "2026-12-06",
++  "note": "Verified against ipsw.me and by reading each IPSW BuildManifest over HTTP range requests. iPad6,11 and iPad7,5 share one 16.1 asset, so the target download is identical to the D10 project's iPad IPSW.",
++  "sources": [
++    {
++      "role": "iphone6s_bootstrap",
++      "product": "iPhone8,1",
++      "version": "15.6",
++      "build": "19G71",
++      "model": "n71ap",
++      "required": false,
++      "filename": "iPhone_4.7_15.6_19G71_Restore.ipsw",
++      "size": 5269474039,
++      "md5": "6eef6c7a41afdd81ce69cfee9bb15979",
++      "sha1": "175e51f7a37fed66847d2d9615a907c677a241aa",
++      "url": "https://updates.cdn-apple.com/2022SummerFCS/fullrestores/012-41736/19A1E631-3FB4-4F85-BE5B-266C40FACEEB/iPhone_4.7_15.6_19G71_Restore.ipsw",
++      "checksum_source": "https://api.ipsw.me/v4/device/iPhone8,1?type=ipsw",
++      "automatic_components": true,
++      "manifest_sha256": "ae641e3166b32c7a646f4e05bc8f938835de3f862c08f141bafd89b836e7a0c1"
++    },
++    {
++      "role": "ipad5_target",
++      "product": "iPad6,11",
++      "version": "16.1",
++      "build": "20B82",
++      "model": "j71sap",
++      "required": true,
++      "provide_rootfs": true,
++      "filename": "iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw",
++      "size": 5409598328,
++      "md5": "88f84390b99bd420bbe23696cfeea87b",
++      "sha1": "29fdeb88ac7affd5b0d7883c7810f422938a4e21",
++      "url": "https://updates.cdn-apple.com/2022FallFCS/fullrestores/012-93170/0E98AA01-052C-470B-9A14-7D610C1A97C6/iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw",
++      "checksum_source": "https://api.ipsw.me/v4/device/iPad6,11?type=ipsw",
++      "manifest_sha256": "3b1b3f79c6eee28e83ed8bc0164a74acb81947e5de3c44f7f3352c238e89b073"
++    },
++    {
++      "role": "iphone8_donor",
++      "product": "iPhone10,1",
++      "version": "16.1",
++      "build": "20B82",
++      "model": "d20ap",
++      "required": true,
++      "provide_rootfs": true,
++      "filename": "iPhone_4.7_P3_16.1_20B82_Restore.ipsw",
++      "size": 5732307056,
++      "md5": "ccf075db67a3c833609c74811548ddce",
++      "sha1": "e5b65144229de3dbd4d2f885fc7c3fd23bf84830",
++      "url": "https://updates.cdn-apple.com/2022FallFCS/fullrestores/012-93302/55AD63F9-AC84-4990-8CD8-4025CE5454DE/iPhone_4.7_P3_16.1_20B82_Restore.ipsw",
++      "checksum_source": "https://api.ipsw.me/v4/device/iPhone10,1?type=ipsw"
++    },
++    {
++      "role": "iphone6s_restore",
++      "product": "iPhone8,1",
++      "version": "15.8.8",
++      "build": "19H422",
++      "model": "n71ap",
++      "required": false,
++      "filename": "iPhone_4.7_15.8.8_19H422_Restore.ipsw",
++      "size": 5270350276,
++      "md5": "0328f97c064c06976b5f6a499f8deba1",
++      "sha1": "b8d93af9335b4182cf4ed5160cf4ca63e25d131a",
++      "url": "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77510/5D4563BF-445C-4D8D-AF56-0BAC336265F3/iPhone_4.7_15.8.8_19H422_Restore.ipsw",
++      "checksum_source": "https://api.ipsw.me/v4/device/iPhone8,1?type=ipsw"
++    }
++  ]
++}
+diff --git a/src/iphone7_port/cli.py b/src/iphone7_port/cli.py
+index 06c5af2..2a5c9cf 100644
+--- a/src/iphone7_port/cli.py
++++ b/src/iphone7_port/cli.py
+@@ -21,19 +21,41 @@ from .install_media import prepare_install, read_media_receipt, verify_media
+ from .rootfs_patches import install_patches, verify_patches
+ from .rootfs_source import prepare_patches
+ from .assets import ASSETS, asset
++from .port_audit import audit
+ from .trollstore import install_trollstore
+ from .sshrd import boot, build_bootstrap, build_ios16, build_system, forward
+ 
+ 
++CAPABILITY_GATES = {
++    "device": "device_query",
++    "ssh": "device_install",
++    "capture": "device_install",
++    "assistive-touch": "device_install",
++    "install": "device_install",
++    "build": "device_install",
++    "boot": "device_install",
++    "kernel-build": "kernel_stages",
++    "kernel-input": "kernel_stages",
++    "bootstrap-donor": "kernel_stages",
++    "kernel": "kernel_stages",
++    "prepare-install": "install_media",
++    "prepare-rootfs-patches": "rootfs_patches",
++    "import-rootfs-patches": "rootfs_patches",
++}
++
++
+ def parser():
+-    root = argparse.ArgumentParser(description="Experimental iPhone 7 Global / iOS 16.1 preparation tool")
++    root = argparse.ArgumentParser(description="Multi-device iOS port preparation tool (D10 release, N71 scaffold)")
+     root.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[2])
++    root.add_argument("--profile", default=None,
++                      help="Device profile in profiles/ (default: d10-20b82.json; or set SEVENUP_PROFILE)")
+     root.add_argument("--version", action="version", version=__version__)
+     commands = root.add_subparsers(dest="command")
+     commands.add_parser("start", help="Confirm each prerequisite and prepare firmware resources; never boots automatically")
+     commands.add_parser("confirm", help="Confirm every prerequisite individually")
+     commands.add_parser("status", help="Show local progress without exposing device identifiers")
+     commands.add_parser("doctor", help="Check host tools and local resource availability")
++    commands.add_parser("port-audit", help="List profile inputs, ABI prerequisites and blockers without touching a phone")
+     cleanup = commands.add_parser("clean", help="Remove disposable installation files and logs; preserve boot bundles, device state and IPSWs")
+     cleanup_mode = cleanup.add_mutually_exclusive_group()
+     cleanup_mode.add_argument('--install', action='store_true', help='Reset only installation media and rootfs archives; also preserve logs')
+@@ -41,7 +63,7 @@ def parser():
+     commands.add_parser("fetch-bootstrap", help="Fetch only pinned 15.6 SSHRD components; no full 15.6 IPSW or phone required")
+     commands.add_parser("bootstrap-donor", help="Reproduce the exact SSHRD-patched 15.6 donor kernel; no phone required")
+     inputs = commands.add_parser("kernel-input", help="Reproduce a pinned research kernel input, preserving its original patch state")
+-    inputs.add_argument("role", choices=["iphone7_bootstrap", "ipad_target", "iphone8_donor"])
++    inputs.add_argument("role", help="Kernel input role for the active profile (bootstrap/target/donor)")
+     chain = commands.add_parser("kernel-build", help="Rebuild source kernel stages with full historical raw-hash checkpoints")
+     chain.add_argument("--through", default="HC3", help="Stop after an explicit historical checkpoint (default: HC3)")
+     chain.add_argument("--fresh", action="store_true", help="Rebuild in an empty private workspace, reusing only verified IPSW components")
+@@ -108,14 +130,20 @@ def doctor(project: Project):
+ 
+ def main(argv=None):
+     args = parser().parse_args(argv)
+-    project = Project(args.project)
++    project = Project(args.project, args.profile)
+     try:
++        gate = CAPABILITY_GATES.get(args.command)
++        if gate:
++            project.require_capability(gate, f"'{args.command}'")
+         if args.command is None:
+-            say("iPhone 7 Global / iOS 16.1 Port Tool (development preview)", 'title')
++            say(f"{project.profile.get('name', project.profile_name)} / iOS port tool (development preview)", 'title')
+             print("Run './run.sh start' for individual prerequisite confirmations.")
+             print("Run './run.sh doctor' to inspect tools and missing firmware without touching the phone.")
++            print("Run './run.sh port-audit' to see profile gaps without a phone.")
+             print("Run './run.sh prepare-install' before the explicit SSHRD rootfs installation stage.")
+             return 0
++        if args.command == "port-audit":
++            return audit(project)
+         if args.command == "start":
+             confirm_preconditions(project)
+             prepare(project)
+@@ -136,7 +164,9 @@ def main(argv=None):
+             fetch_bootstrap(project)
+             prepare_bootstrap_donor(project)
+         elif args.command == "kernel-input":
+-            if args.role == "iphone7_bootstrap":
++            require(args.role in {project.role('bootstrap'), project.role('target'), project.role('donor')},
++                    f"Unknown kernel input role '{args.role}' for profile '{project.profile_name}'.")
++            if args.role == project.role('bootstrap'):
+                 fetch_bootstrap(project)
+             prepare_research_input(project, args.role)
+         elif args.command == "kernel-build":
+diff --git a/src/iphone7_port/confirm.py b/src/iphone7_port/confirm.py
+index 4d61562..6f82315 100644
+--- a/src/iphone7_port/confirm.py
++++ b/src/iphone7_port/confirm.py
+@@ -18,13 +18,28 @@ CHECKS = [
+ ]
+ 
+ 
++def checks_for(project: Project):
++    """Confirmations are derived from the active profile, not from D10 constants."""
++    if project.profile_name == "d10-20b82.json":
++        return CHECKS
++    device, stock = project.profile["device"], project.profile["stock"]
++    models = device.get("models") or [device["model"]]
++    return [
++        ("model", f"Confirm the phone is a {device['product']} ({' / '.join(item.upper() for item in models)}).",
++         device["product"]),
++        ("version", f"Confirm it has just been fully restored to iOS {stock['version']} ({stock['build']}).",
++         stock["version"]),
++        *CHECKS[2:],
++    ]
++
++
+ def confirm_preconditions(project: Project, ask=input):
+     require(sys.stdin.isatty() or ask is not input, "Interactive confirmation requires a terminal. There is no --yes option.")
+     say("\nExperimental installation prerequisites\n", 'title')
+     for item in project.profile["known_limitations"]:
+         say(f"  - {item}", 'warning')
+     answers = {}
+-    for key, question, expected in CHECKS:
++    for key, question, expected in checks_for(project):
+         say(f"\n{question}", 'warning')
+         answer = ask(paint(f"Type exactly '{expected}' to continue: ", 'warning')).strip()
+         if answer != expected:
+@@ -36,7 +51,8 @@ def confirm_preconditions(project: Project, ask=input):
+ 
+ def require_confirmed(project: Project):
+     stage = project.stage("confirmation")
+-    require(all(stage.get("accepted", {}).get(key) is True for key, _, _ in CHECKS), "Individual confirmations are incomplete.")
++    require(all(stage.get("accepted", {}).get(key) is True for key, _, _ in checks_for(project)),
++            "Individual confirmations are incomplete.")
+     require(0 <= time.time() - stage["unix_time"] <= 24 * 3600, "Confirmations expired. Run 'confirm' again.")
+ 
+ 
+diff --git a/src/iphone7_port/core.py b/src/iphone7_port/core.py
+index 400ed5c..0322196 100644
+--- a/src/iphone7_port/core.py
++++ b/src/iphone7_port/core.py
+@@ -15,6 +15,15 @@ from .console import paint
+ from .process import live_run
+ 
+ 
++DEFAULT_PROFILE = "d10-20b82.json"
++PROFILES = ("d10-20b82.json", "n71-20b82.json")
++DEFAULT_ROLES = {
++    "bootstrap": "iphone7_bootstrap",
++    "target": "ipad_target",
++    "donor": "iphone8_donor",
++}
++
++
+ class PortError(Exception):
+     """An actionable failure that must stop the current stage."""
+ 
+@@ -81,15 +90,55 @@ def load_json(path: Path, default=None):
+ 
+ 
+ class Project:
+-    def __init__(self, root: Path):
++    def __init__(self, root: Path, profile: str | None = None):
+         self.root = root.resolve()
+         self.work = self.root / "work"
+         self.output = self.root / "output"
+-        self.profile = load_json(self.root / "profiles/d10-20b82.json")
+-        self.sources = load_json(self.root / "profiles/sources.lock.json")["sources"]
++        self.profile_name = profile or os.environ.get("SEVENUP_PROFILE") or DEFAULT_PROFILE
++        if not self.profile_name.endswith(".json"):
++            self.profile_name += ".json"
++        require(self.profile_name in PROFILES or (self.root / "profiles" / self.profile_name).is_file(),
++                f"Unknown profile '{self.profile_name}'. Bundled profiles: {', '.join(PROFILES)}.")
++        path = self.root / "profiles" / self.profile_name
++        require(path.is_file(), f"Profile file is missing: profiles/{self.profile_name}")
++        self.profile_path = path
++        self.profile = load_json(path)
++        sources_file = self.profile.get("sources_file", "profiles/sources.lock.json")
++        self.sources = load_json(self.root / sources_file)["sources"]
++        self.roles = {**DEFAULT_ROLES, **self.profile.get("roles", {})}
++        self.capabilities = self.profile.get("capabilities", {})
+         # Configuration is fixed by the bundled profiles. Legacy local.json
+         # files are deliberately not read.
+ 
++    def role(self, name: str) -> str:
++        """Resolve a logical source role (bootstrap/target/donor) for this profile."""
++        value = self.roles.get(name)
++        require(bool(value), f"Profile '{self.profile_name}' does not define a '{name}' source role.")
++        return value
++
++    def capability(self, name: str) -> bool:
++        """A profile without an explicit capability block keeps the historical D10 behaviour."""
++        return bool(self.capabilities.get(name, True))
++
++    def require_capability(self, name: str, action: str):
++        if self.capability(name):
++            return
++        reason = self.profile.get("port_blocker") or f"profile status is '{self.profile.get('status', 'unknown')}'"
++        raise PortError(
++            f"{action} is disabled for profile '{self.profile.get('name', self.profile_name)}': {reason} "
++            f"Run './run.sh port-audit --profile {self.profile_name}' for the gap list.")
++
++    def kernel_input(self, name: str) -> Path:
++        """Per-profile kernel input directory; never share bytes between devices."""
++        return self.work / "kernel-inputs" / self.role(name)
++
++    def kernel_reference(self) -> dict:
++        return load_json(self.root / self.profile.get("kernel_reference", "profiles/kernel-reference.json"))
++
++    @property
++    def release_ready(self) -> bool:
++        return bool(self.profile.get("port_ready", True))
++
+     def initialize(self):
+         for path in [self.work, self.output, self.root / "logs"]:
+             path.mkdir(parents=True, exist_ok=True, mode=0o700)
+diff --git a/src/iphone7_port/device.py b/src/iphone7_port/device.py
+index 1c3d231..76b26ae 100644
+--- a/src/iphone7_port/device.py
++++ b/src/iphone7_port/device.py
+@@ -39,8 +39,10 @@ def parse_query(text: str) -> dict:
+ 
+ def validate_device(project: Project, identity: dict, *, require_dfu=False):
+     expected = project.profile["device"]
+-    require(identity["PRODUCT"] == expected["product"] and identity["MODEL"].lower() == expected["model"],
+-            "Only a real iPhone9,1 / D10AP is accepted. Build-time iPad overrides cannot be used for device queries.")
++    models = [str(item).lower() for item in (expected.get("models") or [expected["model"]])]
++    require(identity["PRODUCT"] == expected["product"] and identity["MODEL"].lower() in models,
++            f"Only a real {expected['product']} ({' / '.join(item.upper() for item in models)}) is accepted. "
++            "Build-time donor overrides cannot be used for device queries.")
+     require(identity["CPID"] == expected["cpid"], "Unexpected device CPID.")
+     if require_dfu:
+         require(identity["MODE"].upper() == "DFU", "Put the same phone in DFU mode, then rerun this command.")
+@@ -183,7 +185,8 @@ def collect(project: Project, port=2222, preboot_hash=None, already_mounted=Fals
+     system = read_stock_version(project, ssh)
+     build = system["ProductBuildVersion"]
+     require(build == project.profile["stock"]["build"] and system["ProductVersion"] == project.profile["stock"]["version"],
+-            "Mounted stock rootfs is not the required 15.8.8 / 19H422 installation.")
++            f"Mounted stock rootfs is not the required {project.profile['stock']['version']} / "
++            f"{project.profile['stock']['build']} installation.")
+     active = ssh.run("if [ -f /mnt6/active ]; then /bin/cat /mnt6/active; fi").strip()
+     candidates = ssh.run("/usr/bin/find /mnt6 -name sep-firmware.img4 -type f", timeout=90).splitlines()
+     source = select_sep(candidates, active, preboot_hash)
+diff --git a/src/iphone7_port/firmware.py b/src/iphone7_port/firmware.py
+index 3d89906..bd83e1e 100644
+--- a/src/iphone7_port/firmware.py
++++ b/src/iphone7_port/firmware.py
+@@ -88,7 +88,7 @@ def component_paths(manifest: dict, source: dict, available: set[str]) -> dict:
+         found = [name for name in candidates if name in available]
+         require(len(found) == 1, "Cannot uniquely identify the RestoreRamDisk trustcache.")
+         selected["RestoreTrustCache"] = found[0]
+-    if source["role"] in {"ipad_target", "iphone8_donor"}:
++    if source.get("provide_rootfs", source["role"] in {"ipad_target", "iphone8_donor"}):
+         require(all(key in selected for key in ["OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"]),
+                 "The rootfs and both Cryptex images are required for this profile.")
+     return selected
+@@ -171,7 +171,7 @@ def fetch_bootstrap(project: Project) -> dict:
+     pzb strips output directory prefixes, so every download uses a private cwd.
+     """
+     project.initialize()
+-    source = next(row for row in project.sources if row["role"] == "iphone7_bootstrap")
++    source = next(row for row in project.sources if row["role"] == project.role("bootstrap"))
+     destination = project.work / "extracted" / source["role"]
+     if destination.exists():
+         record = load_json(destination / "resources.json")
+diff --git a/src/iphone7_port/install_media.py b/src/iphone7_port/install_media.py
+index 0aa16cb..c47f8a2 100644
+--- a/src/iphone7_port/install_media.py
++++ b/src/iphone7_port/install_media.py
+@@ -107,7 +107,8 @@ def prepare_install(project: Project):
+         return record
+     require(not folder.exists(), f'Incomplete preparation at {folder}. Move it aside or run clean before preparing again.')
+     # Verify all source components before creating output.
+-    sources = {name: resource(project, 'ipad_target', component) for name, component in (
++    target_role = project.role('target')
++    sources = {name: resource(project, target_role, component) for name, component in (
+         ('root', 'OS'), ('system', 'Cryptex1,SystemOS'), ('app', 'Cryptex1,AppOS'))}
+     require(shutil.disk_usage(project.root).free >= 8 * 1024**3, 'At least 8 GiB of free host space is required to prepare install media.')
+     folder.mkdir(mode=0o700)
+@@ -132,11 +133,12 @@ def prepare_install(project: Project):
+             target.chmod(0o600)
+             artifacts[name] = {'filename': target.name, 'size': target.stat().st_size,
+                                **digest_file(target, ('sha256',)), 'entries': entries}
+-        record = {'schema': 1, 'version': '16.1', 'build': '20B82', 'role': 'ipad_target',
++        record = {'schema': 1, 'version': project.profile['target']['version'],
++                  'build': project.profile['target']['build'], 'role': target_role,
+                   'sources': {key: digest_file(value, ('sha256',))['sha256'] for key, value in sources.items()},
+                   'artifacts': artifacts}
+         save_json(receipt, record)
+-        project.record('install-media', {'folder': str(folder), 'build': '20B82'})
++        project.record('install-media', {'folder': str(folder), 'build': project.profile['target']['build']})
+         say('Raw root.dmg and both Cryptex archives are ready. No phone action was performed.', 'success')
+         return record
+     except BaseException:
+@@ -148,7 +150,8 @@ def read_media_receipt(project: Project):
+     folder = project.root / MEDIA
+     require((folder / 'media.json').is_file(), "Run './run.sh prepare-install' first.")
+     record = load_json(folder / 'media.json')
+-    require(record.get('schema') == 1 and record.get('build') == '20B82' and record.get('role') == 'ipad_target',
++    require(record.get('schema') == 1 and record.get('build') == project.profile['target']['build']
++            and record.get('role') == project.role('target'),
+             'Wrong installation media profile.')
+     require(record['artifacts']['root']['filename'] == 'root.dmg' and (folder / 'root.dmg').is_file(),
+             'root.dmg is missing. Run prepare-install first.')
+diff --git a/src/iphone7_port/kernel.py b/src/iphone7_port/kernel.py
+index 7825b42..eb7829b 100644
+--- a/src/iphone7_port/kernel.py
++++ b/src/iphone7_port/kernel.py
+@@ -13,10 +13,13 @@ from .img4 import split_image
+ 
+ def prepare_bootstrap_donor(project: Project) -> dict:
+     """Apply SSHRD changes once and require the exact historical 15.6 donor."""
+-    source = resource(project, "iphone7_bootstrap", "KernelCache")
+-    lock = load_json(project.root / "profiles/kernel-reference.json")
+-    expected = lock["research_input_raw_sha256"]["iphone7_bootstrap"]
+-    destination = project.work / "kernel-inputs/iphone7_bootstrap"
++    role = project.role("bootstrap")
++    source = resource(project, role, "KernelCache")
++    lock = project.kernel_reference()
++    require(lock.get("analysis_complete", True),
++            f"Profile '{project.profile_name}' has no kernel byte analysis yet; refusing to guess donor hashes.")
++    expected = lock["research_input_raw_sha256"][role]
++    destination = project.kernel_input("bootstrap")
+     if destination.exists():
+         record = load_json(destination / "receipt.json")
+         require(record["source_sha256"] == digest_file(source, ("sha256",))["sha256"], "Bootstrap donor source changed.")
+@@ -55,13 +58,15 @@ def prepare_bootstrap_donor(project: Project) -> dict:
+ 
+ def prepare_research_input(project: Project, role: str) -> dict:
+     """Normalize each source exactly as it was used in the research pipeline."""
+-    if role == "iphone7_bootstrap":
++    if role == project.role("bootstrap"):
+         return prepare_bootstrap_donor(project)
+-    require(role in {"ipad_target", "iphone8_donor"}, "Unsupported kernel input role.")
+-    lock = load_json(project.root / "profiles/kernel-reference.json")
++    require(role in {project.role("target"), project.role("donor")}, "Unsupported kernel input role.")
++    lock = project.kernel_reference()
++    require(lock.get("analysis_complete", True),
++            f"Profile '{project.profile_name}' has no kernel byte analysis yet; refusing to guess input hashes.")
+     recipe = lock["input_recipes"][role]
+     source = resource(project, role, "KernelCache")
+-    destination = project.work / "kernel-inputs" / role
++    destination = project.kernel_input(role)
+     if destination.exists():
+         record = load_json(destination / "receipt.json")
+         require(record["source_sha256"] == digest_file(source, ("sha256",))["sha256"], "Kernel input source changed.")
+@@ -99,7 +104,9 @@ def import_reference(project: Project, source: Path):
+     This accepts only the frozen local artifact, never an arbitrary patched kernel.
+     It is not represented as a clean-IPSW rebuild and is not redistributable input.
+     """
+-    lock = load_json(project.root / "profiles/kernel-reference.json")
++    lock = project.kernel_reference()
++    require(lock.get("analysis_complete", True),
++            f"Profile '{project.profile_name}' has no frozen kernel reference; nothing can be staged.")
+     require(source.is_file(), f"Kernel reference does not exist: {source}")
+     hashes = digest_file(source)
+     require(hashes["md5"] == lock["image_md5"] and hashes["sha256"] == lock["image_sha256"],
+@@ -124,7 +131,7 @@ def import_reference(project: Project, source: Path):
+ 
+ def reference(project: Project) -> Path:
+     stage = project.stage("kernel")
+-    lock = load_json(project.root / "profiles/kernel-reference.json")
++    lock = project.kernel_reference()
+     path = Path(stage["image"])
+     require(stage['mode'] in {'verified-local-reference', 'source-rebuilt'}, 'Unknown staged kernel mode.')
+     expected = stage['image_hashes']['sha256'] if stage['mode'] == 'source-rebuilt' else lock['image_sha256']
+diff --git a/src/iphone7_port/kernel_chain.py b/src/iphone7_port/kernel_chain.py
+index 836a555..f8112b6 100644
+--- a/src/iphone7_port/kernel_chain.py
++++ b/src/iphone7_port/kernel_chain.py
+@@ -33,7 +33,7 @@ def rebuild(project, through='HC3', *, fresh=False):
+             from .core import Project
+             folder = Path(tempfile.mkdtemp(prefix='kernel-fresh-', dir=project.work))
+             (folder / 'extracted').symlink_to(project.work / 'extracted', target_is_directory=True)
+-            isolated = Project(project.root)
++            isolated = Project(project.root, project.profile_name)
+             isolated.work = folder
+             raw = _rebuild(isolated, through)
+             if through == 'HC3':
+@@ -47,11 +47,14 @@ def rebuild(project, through='HC3', *, fresh=False):
+ def _rebuild(project, through):
+     require(__debug__, 'Kernel reconstruction requires Python assertions; do not use python -O.')
+     project.initialize()
+-    lock = load_json(project.root / 'profiles/kernel-stages.json')
++    lock = load_json(project.root / project.profile.get('kernel_stages', 'profiles/kernel-stages.json'))
++    require(lock.get('analysis_complete', True),
++            f"Profile '{project.profile_name}' has no hash-locked stage chain yet. Run 'port-audit' for the gap list.")
++    BOOTSTRAP, TARGET, DONOR = project.role('bootstrap'), project.role('target'), project.role('donor')
+     stages = lock['stages']
+     require(through in {s['id'] for s in stages}, f'Unknown kernel stage {through}.')
+-    prepare_research_input(project, 'ipad_target')
+-    source = project.work / 'kernel-inputs/ipad_target/kernel.research.raw'
++    prepare_research_input(project, TARGET)
++    source = project.kernel_input('target') / 'kernel.research.raw'
+     target = project.work / 'kernel-chain'
+     target.mkdir(parents=True, exist_ok=True)
+     completed = []
+@@ -72,25 +75,25 @@ def _rebuild(project, through):
+             staging = Path(tempfile.mkdtemp(prefix='.' + stage['id'] + '-', dir=target))
+             try:
+                 if stage['id'] == 'CH1':
+-                    prepare_research_input(project, 'iphone8_donor')
+-                    donor = project.work / 'kernel-inputs/iphone8_donor/kernel.research.raw'
++                    prepare_research_input(project, DONOR)
++                    donor = project.kernel_input('donor') / 'kernel.research.raw'
+                     data, edits = kernel_chestnut.apply(source, donor, staging)
+                 elif stage['id'] == 'CH2':
+                     data, edits = kernel_ch2.apply(source, project, staging)
+                 elif stage['id'] == 'DS2':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     data, edits = kernel_d2333.apply(source, donor, project.root / 'profiles/d2333-bindings.json', staging)
+                 elif stage['id'] == 'AG1':
+                     data, edits = kernel_ag1.apply(source, project, staging)
+                 elif stage['id'] == 'AU3':
+-                    prepare_research_input(project, 'iphone8_donor')
+-                    donor = project.work / 'kernel-inputs/iphone8_donor/kernel.research.raw'
++                    prepare_research_input(project, DONOR)
++                    donor = project.kernel_input('donor') / 'kernel.research.raw'
+                     data, edits = kernel_transplant.apply(source, donor, staging,
+                         'com.apple.driver.AppleOrion', 'com.apple.driver.AppleCS35L26Amp', b'\x1b[33mAG1:%.128s\x1b[0m\n\0')
+                 elif stage['id'] == 'AU4':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     bindings, review = kernel_vmca.bind(KC(donor), KC(source), project.root / 'profiles/virtualmca-bindings.json')
+                     data, edits = kernel_transplant.apply(source, donor, staging,
+                         'com.apple.driver.AppleDPDisplay', 'com.apple.driver.AppleVirtualMCA',
+@@ -99,14 +102,14 @@ def _rebuild(project, through):
+                 elif stage['id'] == 'AU5':
+                     data, edits = kernel_aop.apply(source, project, staging)
+                 elif stage['id'] == 'AU6':
+-                    prepare_research_input(project, 'iphone8_donor')
+-                    donor = project.work / 'kernel-inputs/iphone8_donor/kernel.research.raw'
++                    prepare_research_input(project, DONOR)
++                    donor = project.kernel_input('donor') / 'kernel.research.raw'
+                     data, edits = kernel_transplant.apply(source, donor, staging,
+                         'com.apple.driver.AppleCS42L83Audio', 'com.apple.driver.AppleAD81006',
+                         b'\x1b[35mAU4:%.128s\x1b[0m\n\0', b'\x1b[35mAU6:%.128s\x1b[0m\n\0')
+                 elif stage['id'] == 'MG1':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     private, review, slots, extra, patches, finish = kernel_maggie.prepare(KC(donor), KC(source), project.root / 'profiles/maggie-abi.json')
+                     data, edits = kernel_transplant.apply(source, donor, staging,
+                         kernel_maggie.OLD, kernel_maggie.NAME, b'\x1b[35mAU6:%.128s\x1b[0m\n\0', b'\x1b[35mMG1:%.128s\x1b[0m\n\0',
+@@ -117,7 +120,7 @@ def _rebuild(project, through):
+                     data, edits = (kernel_ak1 if stage['id'] == 'AK1' else kernel_ak2).apply(source, staging)
+                 elif stage['id'] == 'BT1':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     private, review = kernel_battery.prepare(KC(donor), KC(source), project.root / 'profiles/d2333-bindings.json', project.root / 'profiles/battery-bindings.json')
+                     def tag(entry):
+                         entry['IOKitPersonalities']['Tigris']['BT1-PortSource'] = 'D10 iOS15.6 SN2400, native16 dependencies'
+@@ -127,7 +130,7 @@ def _rebuild(project, through):
+                         private_bindings=private, private_review=review, entry_transform=tag)
+                 elif stage['id'] == 'MC1':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     private, review, slots, patches, extra, skip, finish = kernel_microphone.prepare(KC(donor), KC(source), project.root / 'profiles/microphone-abi.json')
+                     data, edits = kernel_transplant.apply(source, donor, staging,
+                         kernel_microphone.OLD, kernel_microphone.NAME, b'\x1b[32mBT1:%.128s\x1b[0m\n\0', b'\x1b[33mMC1:%.128s\x1b[0m\n\0',
+@@ -139,21 +142,21 @@ def _rebuild(project, through):
+                     data, edits = kernel_panic.apply(source, battery, project, staging)
+                 elif stage['id'] == 'MC2D':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     data, edits = kernel_mc2.apply(source, donor, project, staging)
+                 elif stage['id'] == 'HU9':
+                     prepare_bootstrap_donor(project)
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     data, edits = kernel_uart.apply(source, donor, project, staging)
+                 elif stage['id'] in {'HU10', 'HU11'}:
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     meta = load_json(target / 'HU9_MC2D_UART_ABI_trace/receipt.json')['edits']
+                     function = kernel_uart_fixes.hu10 if stage['id'] == 'HU10' else kernel_uart_fixes.hu11
+                     data, edits = function(source, donor, meta)
+                 elif stage['id'] == 'HU12':
+                     data, edits = kernel_uart_fixes.hu12(source, project.root / 'profiles/homer-management.json')
+                 elif stage['id'] == 'HC1':
+-                    donor = project.work / 'kernel-inputs/iphone7_bootstrap/kernel.sshrd.raw'
++                    donor = project.kernel_input('bootstrap') / 'kernel.sshrd.raw'
+                     data, edits = kernel_homer_consumer.apply(source, donor, project, staging)
+                 elif stage['id'] == 'HC3':
+                     original = target / 'HU12_management_dispatch/kernelcache.raw'
+diff --git a/src/iphone7_port/port_audit.py b/src/iphone7_port/port_audit.py
+new file mode 100644
+index 0000000..d351d91
+--- /dev/null
++++ b/src/iphone7_port/port_audit.py
+@@ -0,0 +1,129 @@
++"""Static port readiness audit.
++
++This command never talks to a phone and never writes device state. It answers one
++question: for the selected profile, which inputs exist on this host and which
++porting prerequisites are still missing?
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++from .assets import ASSETS
++from .console import paint
++from .core import Project, load_json
++
++CAPABILITY_LABELS = {
++    "device_query": "query a live device over USB",
++    "kernel_stages": "rebuild/transplant kernel stages",
++    "install_media": "prepare root.dmg and Cryptex archives",
++    "rootfs_patches": "reconstruct rootfs compatibility patches",
++    "device_install": "write anything to a device",
++}
++
++SEVERITY_ORDER = {"blocker": 0, "unsupported": 1, "high": 2, "medium": 3, "low": 4}
++
++
++def _format_size(value: int) -> str:
++    return f"{value / 1024 ** 3:.2f} GiB"
++
++
++def _source_rows(project: Project):
++    rows = []
++    for source in project.sources:
++        path = project.root / "inputs/ipsw" / source["filename"]
++        present = path.is_file()
++        size_ok = present and path.stat().st_size == source.get("size")
++        rows.append((source, path, present, size_ok))
++    return rows
++
++
++def audit(project: Project) -> int:
++    profile = project.profile
++
++    def line(text=""):
++        print(text)
++
++    line("")
++    line(paint(f"Port audit: {profile.get('name', project.profile_name)}", "title"))
++    line(f"  profile file : profiles/{project.profile_name}")
++    line(f"  status       : {profile.get('status', 'unknown')}  (port_ready={project.release_ready})")
++    device = profile.get("device", {})
++    models = device.get("models") or [device.get("model")]
++    line(f"  device       : {device.get('product')} / {' / '.join(str(m).upper() for m in models)} / "
++         f"cpid {device.get('cpid')} / {device.get('soc', '')}")
++    stock, target = profile.get("stock", {}), profile.get("target", {})
++    line(f"  stock base   : iOS {stock.get('version')} ({stock.get('build')})")
++    line(f"  target       : iOS {target.get('version')} ({target.get('build')}) via "
++         f"{target.get('resource_product')} / {target.get('resource_model')}")
++    line(f"  roles        : bootstrap={project.role('bootstrap')}  target={project.role('target')}  "
++         f"donor={project.role('donor')}")
++    line("")
++
++    line("Capabilities")
++    for name, label in CAPABILITY_LABELS.items():
++        enabled = project.capability(name)
++        line(f"  {'ALLOW' if enabled else 'BLOCK':6} {name:18} {label}")
++    line("")
++
++    line("Firmware inputs (inputs/ipsw)")
++    missing_required = 0
++    for source, path, present, size_ok in _source_rows(project):
++        if present and size_ok:
++            status = "OK"
++        elif present:
++            status = "SIZE MISMATCH"
++        elif source.get("required"):
++            status = "MISSING"
++            missing_required += 1
++        else:
++            status = "optional, absent"
++        line(f"  {status:16} {source['filename']}")
++        line(f"                   {source['product']} / {source['version']} {source['build']} / "
++             f"{_format_size(source.get('size', 0))}")
++    line("")
++
++    line("Bootstrap assets")
++    for asset_path in profile.get("required_assets", []):
++        name = Path(asset_path).name
++        ok = name in ASSETS
++        line(f"  {'OK' if ok else 'MISSING':16} {asset_path}")
++    line("")
++
++    abi = profile.get("required_abi_profiles", [])
++    if abi:
++        line("Required ABI profiles")
++        for relative in abi:
++            path = project.root / relative
++            line(f"  {'OK' if path.is_file() else 'MISSING':16} {relative}")
++        line("")
++
++    reference_path = project.root / profile.get("kernel_reference", "profiles/kernel-reference.json")
++    reference = load_json(reference_path, {})
++    analysed = bool(reference.get("analysis_complete", True))
++    stages_path = project.root / profile.get("kernel_stages", "profiles/kernel-stages.json")
++    stages = load_json(stages_path, {}).get("stages", []) if stages_path.is_file() else []
++    line("Kernel analysis")
++    line(f"  {'OK' if analysed else 'MISSING':16} ABI/byte analysis for this profile "
++         f"({reference.get('variant', 'unknown')})")
++    line(f"  {'OK' if stages else 'MISSING':16} hash-locked stage chain "
++         f"({len(stages)} stages in {stages_path.name})")
++    line("")
++
++    gaps = sorted(profile.get("port_gaps", []), key=lambda gap: SEVERITY_ORDER.get(gap.get("severity"), 9))
++    if gaps:
++        line("Known gaps")
++        for gap in gaps:
++            line(f"  [{str(gap.get('severity', '?')).upper():11}] {gap.get('summary')}")
++            detail = gap.get("detail")
++            if detail:
++                line(f"              {detail}")
++        line("")
++
++    ready = project.release_ready and missing_required == 0 and analysed and bool(stages)
++    if ready:
++        line(paint("Result: profile is complete for the enabled capabilities.", "success"))
++        return 0
++    line(paint("Result: NOT ready. Device-changing commands stay blocked until every blocker above is cleared.",
++               "warning"))
++    return 3
+diff --git a/src/iphone7_port/sshrd.py b/src/iphone7_port/sshrd.py
+index f5ba0ae..5a15989 100644
+--- a/src/iphone7_port/sshrd.py
++++ b/src/iphone7_port/sshrd.py
+@@ -90,7 +90,7 @@ def build_bootstrap(project: Project):
+     # Verify all local resources before asking the phone to change state.
+     fetch_bootstrap(project)
+     for name in ["iBSS", "iBEC", "KernelCache", "DeviceTree", "RestoreRamDisk", "RestoreTrustCache"]:
+-        resource(project, "iphone7_bootstrap", name)
++        resource(project, project.role("bootstrap"), name)
+     prepare_bootstrap_donor(project)
+     ssh_archive(project)
+     ticket = bootstrap_ticket(project)
+@@ -107,7 +107,7 @@ def build_bootstrap(project: Project):
+     try:
+         for component, kind in [("iBSS", "ibss"), ("iBEC", "ibec")]:
+             decoded, patched = work / f"{component}.dec", work / f"{component}.patched"
+-            project.run([project.tool("gaster"), "decrypt", resource(project, "iphone7_bootstrap", component), decoded])
++            project.run([project.tool("gaster"), "decrypt", resource(project, project.role("bootstrap"), component), decoded])
+             command = [project.tool("iBoot64Patcher"), decoded, patched]
+             if component == "iBEC":
+                 command += ["-b", project.profile["ramdisk_boot_args"], "-n"]
+@@ -115,7 +115,7 @@ def build_bootstrap(project: Project):
+             make_image(project, patched, images / f"{component}.img4", ticket, kind, raw=True)
+         donor_folder = project.work / "kernel-inputs/iphone7_bootstrap"
+         patched, patch = donor_folder / "kernel.sshrd.raw", donor_folder / "kernel.bpatch"
+-        source_kernel = resource(project, "iphone7_bootstrap", "KernelCache")
++        source_kernel = resource(project, project.role("bootstrap"), "KernelCache")
+         ticket_file = images / "build.im4m"
+         ticket_file.write_bytes(ticket)
+         project.run([project.tool("img4"), "-i", source_kernel, "-o", images / "kernelcache.img4",
+@@ -125,12 +125,12 @@ def build_bootstrap(project: Project):
+         project.run([project.tool("img4"), "-i", images / "kernelcache.img4", "-o", donor])
+         require(donor.read_bytes() == patched.read_bytes(), "Packed bootstrap kernel differs from the patcher output.")
+         donor_hash = digest_file(donor, ("sha256",))["sha256"]
+-        expected_donor = load_json(project.root / "profiles/kernel-reference.json")["research_input_raw_sha256"]["iphone7_bootstrap"]
++        expected_donor = project.kernel_reference()["research_input_raw_sha256"][project.role("bootstrap")]
+         say(f"15.6 SSHRD-patched donor SHA256: {donor_hash}", 'success')
+         say(f"Matches the historical research donor: {donor_hash == expected_donor}", 'success' if donor_hash == expected_donor else 'warning')
+-        make_image(project, resource(project, "iphone7_bootstrap", "DeviceTree"), images / "devicetree.img4", ticket, "rdtr")
+-        make_image(project, resource(project, "iphone7_bootstrap", "RestoreTrustCache"), images / "trustcache.img4", ticket, "rtsc")
+-        build_ramdisk(project, "iphone7_bootstrap", work, images / "ramdisk.img4", ticket)
++        make_image(project, resource(project, project.role("bootstrap"), "DeviceTree"), images / "devicetree.img4", ticket, "rdtr")
++        make_image(project, resource(project, project.role("bootstrap"), "RestoreTrustCache"), images / "trustcache.img4", ticket, "rtsc")
++        build_ramdisk(project, project.role("bootstrap"), work, images / "ramdisk.img4", ticket)
+         record = receipt(project, images, "bootstrap", ticket, identity, {"version": "15.6", "sep_loaded_by_mount_filesystems": True})
+         publish_directory(images, destination)
+         project.record("build-bootstrap", {"folder": str(destination), "receipt": record,
+@@ -156,7 +156,7 @@ def build_ios16(project: Project):
+     check_images(bootstrap)
+     kernel = reference(project)
+     for name in ["RestoreRamDisk", "RestoreTrustCache"]:
+-        resource(project, "ipad_target", name)
++        resource(project, project.role("target"), name)
+     destination = project.output / "ios16-sshrd"
+     require(not destination.exists(), f"Output already exists: {destination}")
+     parent = project.work / "build"
+@@ -169,8 +169,8 @@ def build_ios16(project: Project):
+         (images / name).write_bytes(reticket((bootstrap / name).read_bytes(), ticket))
+     (images / "sep.img4").write_bytes(original_sep.read_bytes())
+     (images / "kernelcache.img4").write_bytes(reticket(kernel.read_bytes(), ticket))
+-    make_image(project, resource(project, "ipad_target", "RestoreTrustCache"), images / "trustcache.img4", ticket, "rtsc")
+-    build_ramdisk(project, "ipad_target", work, images / "ramdisk.img4", ticket)
++    make_image(project, resource(project, project.role("target"), "RestoreTrustCache"), images / "trustcache.img4", ticket, "rtsc")
++    build_ramdisk(project, project.role("target"), work, images / "ramdisk.img4", ticket)
+     # IMG4 bytes change with the user's ticket; the compressed IM4P must not.
+     require(split_image((images / "kernelcache.img4").read_bytes())[0] == split_image(kernel.read_bytes())[0],
+             "The HC3 kernel IM4P changed during device-ticket wrapping.")
+diff --git a/tests/test_profile_n71.py b/tests/test_profile_n71.py
+new file mode 100644
+index 0000000..6a976ed
+--- /dev/null
++++ b/tests/test_profile_n71.py
+@@ -0,0 +1,88 @@
++"""Multi-profile scaffolding tests: N71 must be expressible and safely gated."""
++
++import contextlib
++import io
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++
++from iphone7_port.cli import main
++from iphone7_port.core import PortError, Project
++from iphone7_port.device import validate_device
++from iphone7_port.port_audit import audit
++
++ROOT = Path(__file__).resolve().parents[1]
++N71_FILES = ["n71-20b82.json", "sources.n71.json", "kernel-reference.n71.json", "kernel-stages.n71.json"]
++
++
++def n71_root(tmp: Path) -> Path:
++    root = Path(tmp)
++    (root / "profiles").mkdir()
++    (root / "inputs/ipsw").mkdir(parents=True)
++    for name in N71_FILES:
++        shutil.copyfile(ROOT / "profiles" / name, root / "profiles" / name)
++    return root
++
++
++class ProfileTests(unittest.TestCase):
++    def setUp(self):
++        self.temporary = tempfile.TemporaryDirectory()
++        self.root = n71_root(Path(self.temporary.name))
++        self.project = Project(self.root, "n71-20b82.json")
++
++    def tearDown(self):
++        self.temporary.cleanup()
++
++    def test_profile_exposes_roles_and_is_not_ready(self):
++        self.assertEqual(self.project.role("bootstrap"), "iphone6s_bootstrap")
++        self.assertEqual(self.project.role("target"), "ipad5_target")
++        self.assertEqual(self.project.role("donor"), "iphone8_donor")
++        self.assertFalse(self.project.release_ready)
++        self.assertFalse(self.project.capability("kernel_stages"))
++        self.assertEqual(self.project.profile["device"]["cpid"], "0x8000")
++
++    def test_capability_gate_refuses_kernel_work(self):
++        with self.assertRaises(PortError) as caught:
++            self.project.require_capability("kernel_stages", "'kernel-build'")
++        self.assertIn("disabled", str(caught.exception))
++        self.assertIn("port-audit", str(caught.exception))
++
++    def test_cli_exit_code_is_two_for_blocked_stage(self):
++        output = io.StringIO()
++        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
++            code = main(["--project", str(self.root), "--profile", "n71-20b82.json", "kernel-build"])
++        self.assertEqual(code, 2)
++        self.assertIn("disabled", output.getvalue())
++
++    def test_both_a9_variants_are_accepted_and_a10_is_not(self):
++        for model in ("n71ap", "n71map"):
++            validate_device(self.project, {"PRODUCT": "iPhone8,1", "MODEL": model, "CPID": "0x8000"})
++        with self.assertRaises(PortError):
++            validate_device(self.project, {"PRODUCT": "iPhone9,1", "MODEL": "d10ap", "CPID": "0x8010"})
++        with self.assertRaises(PortError):
++            validate_device(self.project, {"PRODUCT": "iPhone8,1", "MODEL": "n71ap", "CPID": "0x8010"})
++
++    def test_audit_reports_missing_asset_inputs_and_abi(self):
++        output = io.StringIO()
++        with contextlib.redirect_stdout(output):
++            code = audit(self.project)
++        text = output.getvalue()
++        self.assertEqual(code, 3)
++        self.assertIn("0x8000.shsh", text)
++        self.assertIn("MISSING", text)
++        self.assertIn("iPhone_4.7_15.6_19G71_Restore.ipsw", text)
++        self.assertIn("profiles/n71-maggie-abi.json", text)
++        self.assertIn("NOT ready", text)
++
++
++class DefaultProfileTests(unittest.TestCase):
++    def test_d10_profile_keeps_all_capabilities(self):
++        project = Project(ROOT)
++        self.assertEqual(project.profile_name, "d10-20b82.json")
++        for capability in ("device_query", "kernel_stages", "install_media", "rootfs_patches", "device_install"):
++            self.assertTrue(project.capability(capability))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/ipsw_manifest.py b/tools/ipsw_manifest.py
+new file mode 100644
+index 0000000..1de63fd
+--- /dev/null
++++ b/tools/ipsw_manifest.py
+@@ -0,0 +1,146 @@
++#!/usr/bin/env python3
++"""Read an IPSW BuildManifest without downloading the whole archive.
++
++Apple IPSWs are ZIP64 files whose central directory sits near the end. This tool
++issues HTTP range requests for the tail, the central directory and
++BuildManifest.plist only, so a 5 GiB firmware can be audited in a few hundred
++kilobytes. A local .ipsw path is also accepted and read with zipfile.
++
++Examples:
++    python3 tools/ipsw_manifest.py <url> --list-device-classes
++    python3 tools/ipsw_manifest.py <url> --device-class j71sap --list-components
++    python3 tools/ipsw_manifest.py /path/to/file.ipsw --device-class n71ap
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import plistlib
++import struct
++import sys
++import urllib.request
++import zipfile
++import zlib
++from pathlib import Path
++
++USER_AGENT = "sevenup-ipsw-audit/1"
++
++
++def _fetch(url: str, start: int, end: int) -> bytes:
++    request = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}", "User-Agent": USER_AGENT})
++    with urllib.request.urlopen(request, timeout=120) as response:
++        return response.read()
++
++
++def _remote_size(url: str) -> int:
++    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
++    with urllib.request.urlopen(request, timeout=60) as response:
++        return int(response.headers["Content-Length"])
++
++
++def _remote_manifest(url: str, size: int) -> bytes:
++    tail = _fetch(url, max(0, size - 262144), size - 1)
++    locator = tail.rfind(b"PK\x06\x07")
++    if locator < 0:
++        raise SystemExit("No ZIP64 locator found; not a ZIP64 IPSW.")
++    record_offset = struct.unpack("<Q", tail[locator + 8:locator + 16])[0]
++    record = _fetch(url, record_offset, record_offset + 55)
++    if record[:4] != b"PK\x06\x06":
++        raise SystemExit("Invalid ZIP64 end-of-central-directory record.")
++    directory_size, directory_offset = struct.unpack("<QQ", record[40:56])
++    directory = _fetch(url, directory_offset, directory_offset + directory_size - 1)
++
++    position, wanted = 0, None
++    while position < len(directory) and directory[position:position + 4] == b"PK\x01\x02":
++        fields = struct.unpack("<IHHHHHHIIIHHHHHII", directory[position:position + 46])
++        name_length, extra_length, comment_length = fields[10], fields[11], fields[12]
++        name = directory[position + 46:position + 46 + name_length].decode("utf-8", "replace")
++        extra = directory[position + 46 + name_length:position + 46 + name_length + extra_length]
++        if name == "BuildManifest.plist":
++            usize, csize, offset = fields[9], fields[8], fields[16]
++            cursor = 0
++            while cursor + 4 <= len(extra):
++                extra_id, extra_size = struct.unpack("<HH", extra[cursor:cursor + 4])
++                body = extra[cursor + 4:cursor + 4 + extra_size]
++                if extra_id == 1:
++                    values = [struct.unpack("<Q", body[k:k + 8])[0] for k in range(0, min(len(body), 24), 8)]
++                    index = 0
++                    if usize == 0xFFFFFFFF:
++                        usize = values[index]
++                        index += 1
++                    if csize == 0xFFFFFFFF:
++                        csize = values[index]
++                        index += 1
++                    if offset == 0xFFFFFFFF:
++                        offset = values[index]
++                cursor += 4 + extra_size
++            wanted = (offset, csize, fields[4])
++        position += 46 + name_length + extra_length + comment_length
++    if wanted is None:
++        raise SystemExit("BuildManifest.plist is not present in the archive.")
++    offset, csize, method = wanted
++    header = _fetch(url, offset, offset + 29)
++    name_length, extra_length = struct.unpack("<HH", header[26:30])
++    start = offset + 30 + name_length + extra_length
++    blob = _fetch(url, start, start + csize - 1)
++    if method == 8:
++        blob = zlib.decompress(blob, -15)
++    return blob
++
++
++def read_manifest(source: str) -> tuple[bytes, dict]:
++    path = Path(source)
++    if path.is_file():
++        with zipfile.ZipFile(path) as archive:
++            blob = archive.read("BuildManifest.plist")
++        return blob, plistlib.loads(blob)
++    blob = _remote_manifest(source, _remote_size(source))
++    return blob, plistlib.loads(blob)
++
++
++def identities(manifest: dict):
++    return manifest.get("BuildIdentities", [])
++
++
++def matching(manifest: dict, device_class: str):
++    return [identity for identity in identities(manifest)
++            if identity.get("Info", {}).get("DeviceClass", "").lower() == device_class.lower()
++            and identity.get("Info", {}).get("RestoreBehavior") == "Erase"
++            and "Customer" in identity.get("Info", {}).get("Variant", "")]
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description="Audit an IPSW BuildManifest without a full download")
++    parser.add_argument("source", help="http(s) URL of an IPSW, or a local .ipsw path")
++    parser.add_argument("--device-class", help="DeviceClass to inspect, for example n71ap or j71sap")
++    parser.add_argument("--list-device-classes", action="store_true", help="Print every DeviceClass in the archive")
++    parser.add_argument("--list-components", action="store_true", help="Print the component paths for --device-class")
++    args = parser.parse_args(argv)
++
++    blob, manifest = read_manifest(args.source)
++    print(f"BuildManifest SHA256: {hashlib.sha256(blob).hexdigest()} ({len(blob)} bytes)")
++    print(f"Version: {manifest.get('ProductVersion')} ({manifest.get('ProductBuildVersion')})")
++    print(f"Products: {', '.join(manifest.get('SupportedProductTypes', []))}")
++
++    classes = sorted({identity.get("Info", {}).get("DeviceClass", "") for identity in identities(manifest)})
++    if args.list_device_classes or not args.device_class:
++        print(f"Device classes ({len(classes)}): {', '.join(classes)}")
++
++    if args.device_class:
++        found = matching(manifest, args.device_class)
++        print(f"Customer erase identities for {args.device_class}: {len(found)}")
++        if not found:
++            return 1
++        identity = found[0]
++        entries = identity.get("Manifest", {})
++        print(f"Components: {len(entries)}")
++        if args.list_components:
++            for key in sorted(entries):
++                info = entries[key].get("Info", {})
++                print(f"  {key:28} {info.get('Path', '')}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.34.1
+

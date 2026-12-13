@@ -28,3 +28,6 @@ __pycache__/
 *.shsh2
 *activation*
 *ticket*
+
+# Generated from the committed .b64 mirrors by tools/decode_profiles.py
+patchsrc/*.json.gz

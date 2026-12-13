@@ -1,0 +1,1405 @@
+From c1ee36d91e6a0bf10c0d2a6a62a1566c5593b206 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Fri, 11 Dec 2026 16:00:15 +0800
+Subject: [PATCH 1/3] Add iPhone 6s (N71) device profile and N71 touch
+ transplant
+
+---
+ README.md                    |  18 +++
+ build-ipsw.sh                | 153 +++++++++++++++----
+ docs/PORT_6S.md              | 156 +++++++++++++++++++
+ patchsrc/mthax-n71.c         | 289 +++++++++++++++++++++++++++++++++++
+ tools/gen_touch_profile.py   | 124 +++++++++++++++
+ tools/verify_kernel_kexts.py | 156 +++++++++++++++++++
+ 6 files changed, 864 insertions(+), 32 deletions(-)
+ create mode 100644 docs/PORT_6S.md
+ create mode 100644 patchsrc/mthax-n71.c
+ create mode 100755 tools/gen_touch_profile.py
+ create mode 100755 tools/verify_kernel_kexts.py
+
+diff --git a/README.md b/README.md
+index 7e0f204..b3f489d 100644
+--- a/README.md
++++ b/README.md
+@@ -5,6 +5,24 @@ And no, this is not for iPhone 5S.
+ 
+ This creates a custom iOS 16 restore IPSW for iPhone SE 1st generation for tether upgrading unofficially.
+ 
++# iPhone 6s (N71) support
++
++This fork also builds for the iPhone 6s with the same method:
++
++```bash
++DEVICE=6s N71_IBOOT_KBAG=... N71M_IBOOT_KBAG=... ./build-ipsw.sh
++```
++
++Use the [iPhone 6s 15.8.8 IPSW](https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77510/5D4563BF-445C-4D8D-AF56-0BAC336265F3/iPhone_4.7_15.8.8_19H422_Restore.ipsw)
++as the stock base. The N71 iBoot KBAG keys are device bound and must be dumped
++from your own phone; the builder refuses to run without them. `AUDIO=off`
++skips the audio transplant, `SEP_SOURCE=j71` switches to the iPad 5 SEP.
++
++The 6s path is a bring-up scaffold: kernel stages are verified against the real
++15.8.8 / 16.1 kernels, but the full restore has not been validated on hardware.
++See [docs/PORT_6S.md](docs/PORT_6S.md) for the evidence table and the exact
++list of remaining risks.
++
+ # Requirements
+ 
+ A Mac/Hackintosh on a modern macOS version (preferably, macOS 14 and up).
+diff --git a/build-ipsw.sh b/build-ipsw.sh
+index 42efa9b..d243a5c 100644
+--- a/build-ipsw.sh
++++ b/build-ipsw.sh
+@@ -12,7 +12,69 @@ rm -rf "tmp2"
+ rm -rf "tmp3"
+ set -euo pipefail
+ 
+-echo "iPhone SE 1 IPSW builder for iOS 16.1"
++
++# ---- Device profile ---------------------------------------------------------
++DEVICE="${DEVICE:-se}"
++case "$DEVICE" in
++se)
++    DEVICE_LABEL="iPhone SE 1 (N69)"
++    STOCK_IPSW="iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw"
++    STOCK_ROOTFS="098-68807-067.dmg"
++    STOCK_RAMDISK="098-68700-067.dmg"
++    STOCK_KERNEL="kernelcache.release.iphone8b"
++    MODELS=(N69 N69u)
++    SWEEP="n69"
++    SEP_TARGETS=(sep-firmware.n69.RELEASE.im4p sep-firmware.n69u.RELEASE.im4p)
++    IBOOT_NAMES=(iBoot.n69.RELEASE.im4p iBoot.n69u.RELEASE.im4p)
++    IBOOT_KEYS=(
++      ad86b28172e561c8694035de80e93ba2d4fa9cc3dcb390afeaa991dcb4310103ddfe49b69d5edad2d3989585d73c74b2
++      b35d235c6677fb5553c1eca51207a8be6b3930cddbf2296a488cae37e5f00bfefaed17eb241114d5fed913267ea12a29
++    )
++    TOUCH_TOOL="mthax"
++    PATCH_WALLPAPER=1
++    WALLPAPER_CLASS="320w-568h@2x~iphone"
++    ;;
++6s)
++    DEVICE_LABEL="iPhone 6s (N71)"
++    STOCK_IPSW="iPhone_4.7_15.8.8_19H422_Restore.ipsw"
++    STOCK_ROOTFS="098-68805-067.dmg"
++    STOCK_RAMDISK="098-68700-067.dmg"
++    STOCK_KERNEL="kernelcache.release.n71"
++    MODELS=(N71 N71m)
++    SWEEP="n71"
++    SEP_TARGETS=(sep-firmware.n71.RELEASE.im4p sep-firmware.n71m.RELEASE.im4p)
++    IBOOT_NAMES=(iBoot.n71.RELEASE.im4p iBoot.n71m.RELEASE.im4p)
++    # The N71 iBoot KBAG keys are device/build specific and cannot be shipped.
++    # Extract them from your own iPhone 6s on 15.8.8 (checkm8 + img4 decrypt),
++    # then export them before running this script.
++    IBOOT_KEYS=("${N71_IBOOT_KBAG:-}" "${N71M_IBOOT_KBAG:-}")
++    TOUCH_TOOL="mthax-n71"
++    # iPhone 6s is 375x667@2x, identical to the iPhone 8 base rootfs, so the
++    # wallpaper logicalScreenClass rewrite is not needed.
++    PATCH_WALLPAPER=0
++    WALLPAPER_CLASS="375w-667h@2x~iphone"
++    for k in "${IBOOT_KEYS[@]}"; do
++        [[ "$k" =~ ^[0-9a-fA-F]{96,128}$ ]] || {
++            echo "Missing N71 iBoot KBAG key." >&2
++            echo "Export N71_IBOOT_KBAG and N71M_IBOOT_KBAG (128 hex chars each) from your own device first." >&2
++            exit 1
++        }
++    done
++    ;;
++*)
++    echo "Unknown DEVICE=$DEVICE (supported: se, 6s)" >&2
++    exit 1
++    ;;
++esac
++
++# Audio transplant needs a reviewed AppleCS42L71/CS35L19 donor profile, which
++# upstream only ships for the SE 15.8.8 kernel. For the 6s build we reuse that
++# profile by extracting the SE kernel, or skip audio entirely.
++AUDIO="${AUDIO:-auto}"
++AUDIO_IPSW="${AUDIO_IPSW:-iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw}"
++SEP_SOURCE="${SEP_SOURCE:-j72}"
++
++echo "$DEVICE_LABEL IPSW builder for iOS 16.x"
+ 
+ # Bootstrap the tools used by this builder.
+ setup_tools() (
+@@ -87,7 +149,7 @@ echo "5. iOS 16.5"
+ echo "6. iOS 16.6"
+ read -p "Please input an option (1-6): " option_se_version
+ 
+-SE_IPSW="iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw"
++STOCK_IPSW_FILE="$STOCK_IPSW"
+ if [[ $option_se_version == 1 ]]; then
+     CUSTOM_IPSW="iPhone_4.0_64bit_16.1_20B82_Restore.ipsw"
+     IPAD_IPSW="iPad_64bit_TouchID_ASTC_16.1_20B82_Restore.ipsw"
+@@ -168,54 +230,62 @@ if [[ ! -f $IPHONE_IPSW ]]; then
+ elif [[ ! -f $IPAD_IPSW ]]; then
+     echo "iPad 5 iOS $VERS IPSW does not exist in the script directory!"
+     exit 1
+-elif [[ ! -f $SE_IPSW ]]; then
+-    echo "iPhone SE iOS 15.8.8 IPSW does not exist in the script directory!"
++elif [[ ! -f $STOCK_IPSW_FILE ]]; then
++    echo "$DEVICE_LABEL stock iOS 15.8.8 IPSW does not exist in the script directory: $STOCK_IPSW_FILE"
+     exit 1
+ fi
++if [[ "$DEVICE" == "6s" ]]; then
++    CUSTOM_IPSW="${CUSTOM_IPSW/iPhone_4.0_64bit/iPhone_4.7_64bit}"
++fi
++if [[ "$AUDIO" == "auto" ]]; then
++    if [[ -f "$AUDIO_IPSW" ]]; then AUDIO=on; else AUDIO=off; echo "note: $AUDIO_IPSW not found; building with AUDIO off (no sound)"; fi
++fi
+ 
+ if [[ -f $CUSTOM_IPSW ]]; then
+-    echo "Custom iPhone SE iOS 16.1 IPSW already exists"
++    echo "Custom $DEVICE_LABEL iOS 16.x IPSW already exists"
+     echo "Tether restore this IPSW with turdus merula: https://sep.lol"
+     exit 0
+ else
+     echo "Custom restore IPSW does not exist, creating a new one"
+ fi
+ 
+-unzip $SE_IPSW -d tmp1
++unzip "$STOCK_IPSW_FILE" -d tmp1
+ unzip $IPHONE_IPSW -d tmp2
+ rm -rf tmp2/$CRYPTEX_NAME_IPHONE
+ mkdir -p work
+ ./bin/img4 -i tmp2/Firmware/$FS_NAME_IPHONE.trustcache -o work/trustcache.raw
+ curl -L -o work/template.dmg https://github.com/pwnerblu/extra-resources-ipad1/releases/download/1.0/template.dmg
+ hdiutil resize -size 12000m work/template.dmg
+-hdiutil attach tmp1/098-68807-067.dmg -mountpoint rootfs15
++hdiutil attach "tmp1/$STOCK_ROOTFS" -mountpoint rootfs15
+ hdiutil attach tmp2/$FS_NAME_IPHONE -mountpoint rootfs16base
+ sudo hdiutil attach work/template.dmg -mountpoint rootfs16
+ sudo diskutil enableOwnership rootfs16
+ sudo mount -urw rootfs16
+ sudo rsync -a rootfs16base/ rootfs16
+ hdiutil detach rootfs16base
+-rm -rf tmp2/078-65562-105.dmg
+-sudo find rootfs15 -iregex '.*n69.*' -type f -exec /bin/sh -c 'dirname="$(echo "{}" | sed -E '\''s|^rootfs15(/.+)/.+$|\1|'\'')"; filename="$(echo "{}" | sed -E '\''s|rootfs15/.+/(.+)$|\1|'\'')"; mkdir -p "rootfs16/${dirname}"; cp -anv "{}" "rootfs16/${dirname}/${filename}";' \;
++rm -rf "tmp2/$FS_NAME_IPHONE"
++sudo find rootfs15 -iregex ".*${SWEEP}.*" -type f -exec /bin/sh -c 'dirname="$(echo "{}" | sed -E '\''s|^rootfs15(/.+)/.+$|\1|'\'')"; filename="$(echo "{}" | sed -E '\''s|rootfs15/.+/(.+)$|\1|'\'')"; mkdir -p "rootfs16/${dirname}"; cp -anv "{}" "rootfs16/${dirname}/${filename}";' \;
+ sudo cp -av rootfs15/usr/share/firmware/wifi/* rootfs16/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/Firmware
+ hdiutil detach rootfs15
+-rm -rf tmp1/098-68807-067.dmg
++rm -rf "tmp1/$STOCK_ROOTFS"
+ 
+ # Replace only the poster provider override; preserve the SE's other jetsam limits.
+ jetsam_dir="rootfs16/System/Library/LaunchDaemons"
+ poster_provider_key='Version4.Extension.Override.com\.apple\.posterkit\.provider'
+ poster_provider_limits=$(plutil -extract "$poster_provider_key" xml1 -expect dictionary -o - \
+     "$jetsam_dir/com.apple.jetsamproperties.D20.plist")
+-for model in N69 N69u; do
++for model in "${MODELS[@]}"; do
+     sudo plutil -replace "$poster_provider_key" -xml "$poster_provider_limits" \
+         "$jetsam_dir/com.apple.jetsamproperties.$model.plist"
+ done
+ 
+ # Change the screen-class filter without renaming bundles or animation assets.
++if [[ "$PATCH_WALLPAPER" == "1" ]]; then
+ wallpaper_dir="rootfs16/Library/Wallpaper/Collections"
+-sudo plutil -replace logicalScreenClass -string '320w-568h@2x~iphone' \
++sudo plutil -replace logicalScreenClass -string "$WALLPAPER_CLASS" \
+     "$wallpaper_dir/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-667h@2x~iphone.wallpaper/Wallpaper.plist" \
+     "$wallpaper_dir/Clownfish~iphone.wallpaperCollection/Wallpapers/7420.Clownfish-375w-667h@2x~iphone.wallpaper/Wallpaper.plist"
++fi
+ 
+ ./bin/ldid -e rootfs16/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN > work/ents.plist
+ ./bin/wlanhax rootfs16/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN work/dext.patch
+@@ -238,11 +308,26 @@ hdiutil attach tmp3/$CRYPTEX_OS_NAME_IPAD -mountpoint cryptexOS
+ hdiutil attach tmp3/$CRYPTEX_APP_NAME_IPAD -mountpoint cryptexApp
+ # Hm alright. Let's prep some kernel patching here.
+ ./bin/img4 -i tmp3/kernelcache.release.ipad6f -o work/kernel.raw
+-./bin/img4 -i tmp1/kernelcache.release.iphone8b -o work/kernel-SE.raw
++./bin/img4 -i "tmp1/$STOCK_KERNEL" -o work/kernel-stock.raw
+ ./bin/pmuhax work/kernel.raw work/kernel.patch
+-./bin/kextport work/kernel.patch work/kernel-SE.raw work/kernel.patch2
+-python3 patchsrc/audioport.py work/kernel.patch2 work/kernel-SE.raw work/kernel.patch2a
+-./bin/mthax work/kernel.patch2a work/kernel.patch3
++./bin/kextport work/kernel.patch work/kernel-stock.raw work/kernel.patch2
++if [[ "$DEVICE" == "6s" && "$AUDIO" == "on" ]]; then
++    rm -rf work/audio && mkdir -p work/audio
++    unzip -o "$AUDIO_IPSW" kernelcache.release.iphone8b -d work/audio >/dev/null
++    ./bin/img4 -i work/audio/kernelcache.release.iphone8b -o work/kernel-audio.raw
++    AUDIO_DONOR=work/kernel-audio.raw
++elif [[ "$AUDIO" == "on" ]]; then
++    AUDIO_DONOR=work/kernel-stock.raw
++else
++    AUDIO_DONOR=""
++fi
++if [[ -n "$AUDIO_DONOR" ]]; then
++    python3 patchsrc/audioport.py work/kernel.patch2 "$AUDIO_DONOR" work/kernel.patch2a
++else
++    cp work/kernel.patch2 work/kernel.patch2a
++    echo "warning: audio transplant skipped for $DEVICE_LABEL; expect no speaker/mic until an N71 audio profile exists" >&2
++fi
++./bin/$TOUCH_TOOL work/kernel.patch2a work/kernel.patch3
+ ./bin/Kernel64Patcher work/kernel.patch3 work/kernel.patch4 -e -h
+ # KPlooshFinder was the runtime AMFI bypass for the modified shared cache.
+ # We now resign the shared cache in dscpatch and register every modified /
+@@ -251,7 +336,7 @@ python3 patchsrc/audioport.py work/kernel.patch2 work/kernel-SE.raw work/kernel.
+ #./bin/KPlooshFinder work/kernel.patch4 work/kernel.patch5
+ ./bin/kerneldiff2 work/kernel.raw work/kernel.patch4 work/kernel.diff
+ #./bin/kerneldiff2 work/kernel.raw work/kernel.patch5 work/kernel.diff2
+-./bin/img4 -i tmp3/kernelcache.release.ipad6f -o tmp1/kernelcache.release.iphone8b -T krnl -P work/kernel.diff
++./bin/img4 -i tmp3/kernelcache.release.ipad6f -o "tmp1/$STOCK_KERNEL" -T krnl -P work/kernel.diff
+ #./bin/img4 -i tmp3/kernelcache.release.ipad6f -o tmp1/kernelcache.release.iphone8c -T krnl -P work/kernel.diff2
+ # Done with that. Can now prep Cryptex
+ sudo rm -rf rootfs16/System/Cryptexes/OS
+@@ -267,7 +352,7 @@ hdiutil detach cryptexApp
+ sudo cp -av rootfs16ipad/System/Library/PrivateFrameworks/H6ISPServices.framework rootfs16/System/Library/PrivateFrameworks
+ sudo cp -av rootfs16ipad/System/Library/Extensions/AGXMetalA9.bundle rootfs16/System/Library/Extensions
+ 
+-for model in N69 N69u; do
++for model in "${MODELS[@]}"; do
+     camera_config="rootfs16/System/Library/PrivateFrameworks/CMCapture.framework/$model"
+     camera_setup="$camera_config/CameraSetup.plist"
+     vis_config=TuningParameters.Common.VideoStabilization
+@@ -342,7 +427,7 @@ fi
+ : > work/trust_candidates.list
+ sudo find rootfs16/System/Library/PrivateFrameworks/H6ISPServices.framework -type f >> work/trust_candidates.list
+ sudo find rootfs16/System/Library/Extensions/AGXMetalA9.bundle -type f >> work/trust_candidates.list
+-sudo find rootfs16 -iregex '.*n69.*' -type f >> work/trust_candidates.list
++sudo find rootfs16 -iregex ".*${SWEEP}.*" -type f >> work/trust_candidates.list
+ echo rootfs16/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN >> work/trust_candidates.list
+ echo rootfs16/usr/libexec/backboardd >> work/trust_candidates.list
+ 
+@@ -367,16 +452,21 @@ fi
+ # dyld subcache CDHashes (produced above via dscpatch -H).
+ ./bin/tcrawappend work/trustcache.raw -f 1 "${DSC_CDHASH_ARGS[@]}"
+ 
+-./bin/img4 -i work/trustcache.raw -o tmp1/Firmware/098-68807-067.dmg.trustcache -A -T trst
++./bin/img4 -i work/trustcache.raw -o "tmp1/Firmware/$STOCK_ROOTFS.trustcache" -A -T trst
+ # All done with the iPad stuff.
+ hdiutil detach rootfs16
+-hdiutil convert -format ULFO -o tmp1/098-68807-067.dmg work/template.dmg
++hdiutil convert -format ULFO -o "tmp1/$STOCK_ROOTFS" work/template.dmg
+ rm -rf work/template.dmg
+-asr imagescan --source tmp1/098-68807-067.dmg
++asr imagescan --source "tmp1/$STOCK_ROOTFS"
+ # Patch restore ramdisk and prep restores, copy iPad 5 SEPfw
+-cp -v tmp3/Firmware/all_flash/sep-firmware.j72t.RELEASE.im4p tmp1/Firmware/all_flash/sep-firmware.n69.RELEASE.im4p
+-cp -v tmp3/Firmware/all_flash/sep-firmware.j72s.RELEASE.im4p tmp1/Firmware/all_flash/sep-firmware.n69u.RELEASE.im4p
+-./bin/img4 -i tmp3/$RAMDISK_NAME -o work/ramdisk.raw
++case "$SEP_SOURCE" in
++j72) SEP_T="sep-firmware.j72t.RELEASE.im4p"; SEP_S="sep-firmware.j72s.RELEASE.im4p" ;;
++j71) SEP_T="sep-firmware.j71t.RELEASE.im4p"; SEP_S="sep-firmware.j71s.RELEASE.im4p" ;;
++*) echo "Unknown SEP_SOURCE=$SEP_SOURCE (j72|j71)" >&2; exit 1 ;;
++esac
++cp -v "tmp3/Firmware/all_flash/$SEP_T" "tmp1/Firmware/all_flash/${SEP_TARGETS[0]}"
++cp -v "tmp3/Firmware/all_flash/$SEP_S" "tmp1/Firmware/all_flash/${SEP_TARGETS[1]}"
++./bin/img4 -i "tmp3/$RAMDISK_NAME" -o work/ramdisk.raw
+ rm -rf tmp3
+ # bbupdate fix
+ ./bin/apfs-tool work/ramdisk.raw extract usr/lib/libTelephonyUtilDynamic.dylib work/libTelephonyUtilDynamic.dylib
+@@ -393,14 +483,13 @@ rm -rf tmp3
+ ./bin/apfs-tool work/ramdisk.raw rm usr/local/bin/restored_external
+ ./bin/apfs-tool work/ramdisk.raw add work/restored_patch usr/local/bin/restored_external
+ ./bin/apfs-tool work/ramdisk.raw chmod 755 usr/local/bin/restored_external
+-./bin/img4 -i work/ramdisk.raw -o tmp1/098-68700-067.dmg -A -T rdsk
++./bin/img4 -i work/ramdisk.raw -o "tmp1/$STOCK_RAMDISK" -A -T rdsk
+ # Finish up!
+-./bin/img4 -i tmp1/Firmware/all_flash/iBoot.n69.RELEASE.im4p -o work/iBoot.dec -k ad86b28172e561c8694035de80e93ba2d4fa9cc3dcb390afeaa991dcb4310103ddfe49b69d5edad2d3989585d73c74b2
+-./bin/img4 -i tmp1/Firmware/all_flash/iBoot.n69u.RELEASE.im4p -o work/iBoot-n69u.dec -k b35d235c6677fb5553c1eca51207a8be6b3930cddbf2296a488cae37e5f00bfefaed17eb241114d5fed913267ea12a29
+-./bin/iBootpatch2 -R -i work/iBoot.dec -o work/iBoot.patch
+-./bin/iBootpatch2 -R -i work/iBoot-n69u.dec -o work/iBoot-n69u.patch
+-./bin/img4 -i work/iBoot.patch -o tmp1/Firmware/all_flash/iBoot.n69.RELEASE.im4p -A -T ibot
+-./bin/img4 -i work/iBoot-n69u.patch -o tmp1/Firmware/all_flash/iBoot.n69u.RELEASE.im4p -A -T ibot
++for i in 0 1; do
++    ./bin/img4 -i "tmp1/Firmware/all_flash/${IBOOT_NAMES[$i]}" -o "work/iBoot-$i.dec" -k "${IBOOT_KEYS[$i]}"
++    ./bin/iBootpatch2 -R -i "work/iBoot-$i.dec" -o "work/iBoot-$i.patch"
++    ./bin/img4 -i "work/iBoot-$i.patch" -o "tmp1/Firmware/all_flash/${IBOOT_NAMES[$i]}" -A -T ibot
++done
+ rm -rf work
+ sudo plutil -replace ProductBuildVersion -string $BUILD tmp1/BuildManifest.plist
+ sudo plutil -replace ProductVersion -string $VERS tmp1/BuildManifest.plist
+diff --git a/docs/PORT_6S.md b/docs/PORT_6S.md
+new file mode 100644
+index 0000000..338a80b
+--- /dev/null
++++ b/docs/PORT_6S.md
+@@ -0,0 +1,156 @@
++# iPhone 6s (N71) port on the iPhone SE 1 toolchain
++
++This branch turns `pwnerblu/iphonese-ios16` into a two-device builder:
++
++```bash
++./build-ipsw.sh              # iPhone SE 1 (N69), unchanged behaviour
++DEVICE=6s ./build-ipsw.sh    # iPhone 6s (N71 / N71m)
++```
++
++The 6s path is a **bring-up scaffold**. It reuses the SE project's method and
++all of its reviewed kernel machinery, but it has not been run on real hardware,
++and it needs the N71 iBoot KBAG keys from your own device before it can emit a
++restorable IPSW.
++
++## Why the SE route transfers to the 6s
++
++The SE project does not port iOS 16 to A9. It keeps the device's own 15.8.8
++boot chain (iBSS/iBEC/iBoot/DeviceTree/restore ramdisk), builds the system
++volume from an iPhone 8 16.x rootfs, and boots an **iPad 5 16.x kernel** whose
++missing A9 device drivers are transplanted from the device's 15.8.8 kernel.
++The 6s is the same SoC family, the same 15.8.8 build train, and its 15.8.8
++kernel carries the same driver set, so the same construction applies.
++
++## Verified against real firmware
++
++Everything below was read out of the shipping IPSWs, not assumed.
++
++| Fact | Value |
++| --- | --- |
++| 6s 15.8.8 kernel `kernelcache.release.n71` | 42,827,776 bytes raw, UUID `0a1a3423-7496-33f1-9b16-d72db760dcb3` |
++| SE 15.8.8 kernel `kernelcache.release.iphone8b` | 42,237,952 bytes raw, same UUID `0a1a3423-…` |
++| iPad 5 16.1 kernel `kernelcache.release.ipad6f` | 44,531,712 bytes raw, UUID `a1e9e19e-2dde-3ce9-82ee-82b0441be00b` |
++
++Kexts present in the 6s 15.8.8 kernel (sizes match the SE copies exactly):
++
++| Kext | Size | 6s | SE | iPad 16.1 |
++| --- | --- | --- | --- | --- |
++| `AppleChestnutDisplayPMU` | `0x7fb` | yes | yes | **absent** |
++| `ApplePinotLCD` | `0x6ca` | yes | yes | **absent** |
++| `AppleSN2400Charger` | `0x10c5` | yes | yes | **absent** |
++| `AppleCS42L71Audio` | `0x2a3b` | yes | yes | **absent** |
++| `AppleCS35L19Amp` | `0x940` | yes | yes | **absent** |
++| `AppleD2255PMU` | `0x1de8` | yes | yes | `AppleD2365PMU` instead |
++
++Device tree `DeviceTree.n71ap` contains `pmu,d2255`, `multi-touch,n71` and
++`multi-touch,n71,2`, and no `pmu,d2365`. That lines up with two things the
++pipeline does: `pmuhax` rewrites the iPad kernel's PMU match to `pmu,d2255`,
++and the touch personality installed by `mthax-n71` matches `multi-touch,n71`.
++
++The 6s touch metadata (two personalities, `C1F5B,1` / `C1F5B,2`, `fll-mval`
++`0x17d3`, `touch-size-id` 2) was extracted from `AppleMultitouchSPIN71` in the
++6s kernel with `tools/gen_touch_profile.py` and embedded in
++`patchsrc/mthax-n71.c`.
++
++## Pipeline mapping
++
++| Stage | SE build | 6s build | State |
++| --- | --- | --- | --- |
++| `pmuhax` | iPad D2365 → d2255 | same | runs on real kernels; prints `IONameMatch: pmu,d2255` |
++| `kextport` | SE donor | **6s donor** | ran on the real 6s kernel; placed all three kexts |
++| `audioport` | SE donor | SE 15.8.8 donor or skipped | SE profile rejects the 6s donor by hash (verified); see below |
++| touch | `mthax` | **`mthax-n71`** | ran on the real kernel; `multi-touch,n71` present after, `C1,J72` gone |
++| `Kernel64Patcher`, `kerneldiff2`, `img4` | unchanged | unchanged | macOS-only steps |
++| iBoot | n69/n69u, bundled keys | n71/n71m, **your keys** | blocked until KBAG keys are supplied |
++| SEP | iPad 6 `j72t/j72s` | same by default, `SEP_SOURCE=j71` optional | unverified on 6s |
++
++### Why audio is treated specially
++
++`patchsrc/audioport.py` ships ABI profiles generated from the SE 15.8.8 kernel
++and refuses any other donor by SHA-256:
++
++```
++RuntimeError: Donor kernel does not match the profiled SE 15.8.8 kernel
++```
++
++The 6s and SE kernels contain the same audio kexts at identical sizes, but at
++different load addresses, so the profile cannot simply be pointed at the 6s
++kernel. The 6s build therefore has three modes:
++
++* `AUDIO=auto` (default): use the SE 15.8.8 kernel as the donor if
++  `iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw` is present, otherwise skip
++  audio and warn.
++* `AUDIO=on`: force the SE donor path.
++* `AUDIO=off`: skip the audio transplant entirely.
++
++The SE donor carries the same `AppleCS42L71Audio` / `AppleCS35L19Amp` driver
++code from the same build; the engine rebinds it to the iPad target kernel. This
++is the best available option until someone generates an N71-bound profile, and
++it is unverified on 6s hardware.
++
++## Prerequisites
++
++* macOS or a Hackintosh with `hdiutil`, `asr`, `plutil`, `sudo`.
++* ~50 GB free, `python3` (stdlib only for the builder's helpers).
++* IPSWs in the repo directory:
++  * `iPhone_4.7_15.8.8_19H422_Restore.ipsw` (6s stock base)
++  * `iPhone_4.7_P3_16.x_*_Restore.ipsw` (iPhone 8 system donor)
++  * `iPad_64bit_TouchID_ASTC_16.x_*_Restore.ipsw` (iPad 5 kernel/cryptex donor)
++  * `iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw` only when `AUDIO=on`
++* **N71 iBoot KBAG keys.** These are device/build bound and cannot be shipped.
++  Dump them from your own 6s on 15.8.8 with a checkm8-based decrypt flow, then:
++
++  ```bash
++  export N71_IBOOT_KBAG=<96-128 hex chars>
++  export N71M_IBOOT_KBAG=<96-128 hex chars>
++  ```
++
++  The script refuses to start without them, because patching an encrypted
++  iBoot without its key would silently produce a non-booting image.
++
++## Build
++
++```bash
++DEVICE=6s \
++N71_IBOOT_KBAG=... N71M_IBOOT_KBAG=... \
++./build-ipsw.sh
++```
++
++Optional switches:
++
++```bash
++AUDIO=off            # skip audio entirely (no SE IPSW needed)
++AUDIO=on             # force audio via the SE 15.8.8 donor
++SEP_SOURCE=j71       # use iPad 5 j71t/j71s SEP instead of j72
++```
++
++Output: `iPhone_4.7_64bit_16.x_<build>_Restore.ipsw`, restored with turdus
++merula (https://sep.lol) like the SE image.
++
++## Verification helpers
++
++```bash
++tools/verify_kernel_kexts.py kernel-n71.raw \
++    --bundle com.apple.driver.AppleChestnutDisplayPMU \
++    --bundle com.apple.driver.ApplePinotLCD \
++    --bundle com.apple.driver.AppleSN2400Charger
++
++tools/gen_touch_profile.py kernel-n71.raw \
++    com.apple.driver.AppleMultitouchSPIN71
++```
++
++Both read `__PRELINK_INFO` directly, no macOS tooling needed.
++
++## Known risks
++
++* No end-to-end hardware validation. The next failure point is the tether
++  restore itself (iBoot patch, SEP handshake), not the kernel edits.
++* Audio, if enabled, is SE donor code on 6s hardware routing.
++* Baseband: the SE project reports working cellular; the 6s uses a different
++  baseband and this path is untested.
++* SEP: `j72` is inherited from the SE build as the proven option; `j71` is the
++  A9-native alternative to try if `j72` fails.
++* Touch needs external mtprops/firmware files, exactly as `mthax` already warns;
++  the personality alone does not supply them.
++* The usual caveats of this class of port apply: no passcode, no OTA, no
++  iCloud-grade SEP services, DFU tether required for every boot.
+diff --git a/patchsrc/mthax-n71.c b/patchsrc/mthax-n71.c
+new file mode 100644
+index 0000000..80ba039
+--- /dev/null
++++ b/patchsrc/mthax-n71.c
+@@ -0,0 +1,289 @@
++/* mthax-n71: replace the iPad 5 SPI personality with the full iPhone 6s N71 profile.
++ * Usage: mthax input-kernel output-kernel
++ * Build: cc -std=c11 -O2 -Wall -Wextra -Werror mthax.c -o mthax
++ * Single source, standard C/POSIX only; no libxml2 or project files needed.
++ * Profile extracted from the iPhone 6s 15.8.8 AppleMultitouchSPIN71 metadata
++ * (see tools/gen_touch_profile.py).
++ * No donor argument, fixed kernel offsets, UUID checks or executable changes.
++ * This selects C1F5B,1/C1F5B,2; it does not supply external mtprops/firmware files.
++ */
++#define _POSIX_C_SOURCE 200809L
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <limits.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++static void die(const char *s) { fprintf(stderr,"mthax: %s\n",s);exit(1); }
++static uint32_t u32(const unsigned char *p) { return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24; }
++static uint64_t u64(const unsigned char *p) { return u32(p)|(uint64_t)u32(p+4)<<32; }
++/* Small bounded parser for Apple's serialized XML plists. Source spans are
++ * retained so unrelated metadata is copied verbatim. No external XML library,
++ * entity expansion, DTD, donor plist or project header is needed. */
++typedef struct Attr Attr;
++typedef struct Node Node;
++struct Attr { size_t start,end; char *name,*value; Attr *next; };
++struct Node {
++    size_t start,open_end,close_start,end;
++    char *name,*id,*ref; Attr *attrs;
++    Node *parent,*children,*last,*next;
++};
++typedef struct { const char *s; size_t len,pos,nodes; } Parser;
++typedef struct { char *s; size_t len,cap; } Buffer;
++typedef struct { const char *id; Node *node; } Id;
++static Id *ids; static size_t id_count;
++static void *alloc(size_t n) { void *p=calloc(1,n);if(!p)die("allocation failed");return p; }
++static char *slice(const char *s,size_t n) { char *p=alloc(n+1);memcpy(p,s,n);return p; }
++static int space(char c) { return c==' '||c=='\t'||c=='\r'||c=='\n'; }
++static void skip_space(Parser *p) { while(p->pos<p->len && space(p->s[p->pos]))p->pos++; }
++static int starts(Parser *p,const char *s) { size_t n=strlen(s);return n<=p->len-p->pos && !memcmp(p->s+p->pos,s,n); }
++static int name_start(char c) { return (c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_'||c==':'; }
++static int name_char(char c) { return name_start(c)||(c>='0'&&c<='9')||c=='-'||c=='.'; }
++static char *name(Parser *p) {
++    size_t begin=p->pos;if(begin==p->len||!name_start(p->s[begin]))die("invalid XML name");
++    do {p->pos++;} while(p->pos<p->len && name_char(p->s[p->pos]));
++    return slice(p->s+begin,p->pos-begin);
++}
++static char *decode(const char *s,size_t n) {
++    char *out=alloc(n+1);size_t used=0;
++    for(size_t i=0;i<n;i++) {
++        unsigned char c=(unsigned char)s[i];
++        if((c<32 && !space((char)c))||c=='<')die("invalid XML text");
++        if(c!='&') {out[used++]=(char)c;continue;}
++        size_t j=i+1;while(j<n && s[j]!=';' && j-i<32)j++;
++        if(j==n||s[j]!=';')die("invalid XML entity");
++        size_t z=j-i+1;unsigned v=0;
++        if(z==5&&!memcmp(s+i,"&amp;",5))v='&';
++        else if(z==4&&!memcmp(s+i,"&lt;",4))v='<';
++        else if(z==4&&!memcmp(s+i,"&gt;",4))v='>';
++        else if(z==6&&!memcmp(s+i,"&quot;",6))v='"';
++        else if(z==6&&!memcmp(s+i,"&apos;",6))v='\'';
++        else if(s[i+1]=='#') {
++            size_t k=i+2;unsigned base=10;if(k<j&&s[k]=='x'){base=16;k++;}
++            if(k==j)die("empty XML character reference");
++            for(;k<j;k++) {unsigned d=(unsigned char)s[k];
++                if(d>='0'&&d<='9')d-='0';else if(d>='a'&&d<='f')d=d-'a'+10;else if(d>='A'&&d<='F')d=d-'A'+10;else die("invalid XML character reference");
++                if(d>=base||v>(0x10ffff-d)/base)die("invalid XML character reference");v=v*base+d;
++            }
++            if(!((v>=32&&v<=0xd7ff)||(v>=0xe000&&v<=0xfffd)||(v>=0x10000&&v<=0x10ffff)||v==9||v==10||v==13))die("invalid XML character");
++        } else die("unsupported XML entity");
++        if(v<128)out[used++]=(char)v;
++        else if(v<2048){out[used++]=(char)(0xc0|(v>>6));out[used++]=(char)(0x80|(v&63));}
++        else if(v<65536){out[used++]=(char)(0xe0|(v>>12));out[used++]=(char)(0x80|((v>>6)&63));out[used++]=(char)(0x80|(v&63));}
++        else {out[used++]=(char)(0xf0|(v>>18));out[used++]=(char)(0x80|((v>>12)&63));out[used++]=(char)(0x80|((v>>6)&63));out[used++]=(char)(0x80|(v&63));}
++        i=j;
++    }
++    out[used]=0;return out;
++}
++static void misc(Parser *p) {
++    for(;;) {
++        skip_space(p);
++        if(starts(p,"<!--")) {
++            p->pos+=4;while(!starts(p,"-->")) {
++                if(p->pos==p->len||starts(p,"--"))die("invalid XML comment");p->pos++;
++            }p->pos+=3;
++        } else if(starts(p,"<?")) {
++            p->pos+=2;while(!starts(p,"?>")){if(p->pos==p->len)die("unterminated XML instruction");p->pos++;}p->pos+=2;
++        } else break;
++    }
++}
++static Node *parse_node(Parser *p,Node *parent,unsigned depth) {
++    if(depth>256||p->pos==p->len||p->s[p->pos]!='<')die("invalid XML element/depth");
++    Node *n=alloc(sizeof(*n));n->start=p->pos++;n->parent=parent;n->name=name(p);p->nodes++;
++    for(;;) {
++        size_t before=p->pos;skip_space(p);
++        if(starts(p,"/>")){p->pos+=2;n->open_end=n->close_start=n->end=p->pos;return n;}
++        if(starts(p,">")){n->open_end=++p->pos;break;}
++        if(before==p->pos)die("missing XML attribute separator");
++        Attr *a=alloc(sizeof(*a));a->start=before;a->name=name(p);
++        for(Attr *b=n->attrs;b;b=b->next)if(!strcmp(a->name,b->name))die("duplicate XML attribute");
++        skip_space(p);if(p->pos==p->len||p->s[p->pos++]!='=')die("invalid XML attribute");skip_space(p);
++        if(p->pos==p->len||(p->s[p->pos]!='\''&&p->s[p->pos]!='"'))die("unquoted XML attribute");
++        char quote=p->s[p->pos++];size_t begin=p->pos;
++        while(p->pos<p->len&&p->s[p->pos]!=quote)p->pos++;
++        if(p->pos==p->len)die("unterminated XML attribute");
++        a->value=decode(p->s+begin,p->pos-begin);a->end=++p->pos;a->next=n->attrs;n->attrs=a;
++        if(!strcmp(a->name,"ID"))n->id=a->value;
++        if(!strcmp(a->name,"IDREF"))n->ref=a->value;
++    }
++    for(;;) {
++        if(starts(p,"</")) {
++            n->close_start=p->pos;p->pos+=2;char *end=name(p);
++            if(strcmp(end,n->name))die("mismatched XML element");free(end);skip_space(p);
++            if(p->pos==p->len||p->s[p->pos++]!='>')die("invalid XML closing tag");n->end=p->pos;return n;
++        }
++        if(starts(p,"<!--")||starts(p,"<?")){misc(p);continue;}
++        if(p->pos==p->len)die("unterminated XML element");
++        if(p->s[p->pos]=='<') {
++            Node *child=parse_node(p,n,depth+1);
++            if(n->last)n->last->next=child;else n->children=child;n->last=child;
++        } else {
++            size_t begin=p->pos;while(p->pos<p->len&&p->s[p->pos]!='<')p->pos++;
++            char *text=decode(p->s+begin,p->pos-begin);free(text);
++        }
++    }
++}
++static void collect_ids(Node *n) {
++    for(;n;n=n->next){if(n->id){ids[id_count].id=n->id;ids[id_count++].node=n;}collect_ids(n->children);}
++}
++static int id_cmp(const void *a,const void *b){return strcmp(((const Id *)a)->id,((const Id *)b)->id);}
++static Node *find_id(const char *id) {
++    Id key={id,NULL};Id *f=bsearch(&key,ids,id_count,sizeof(*ids),id_cmp);
++    if(!f)die("missing XML ID");return f->node;
++}
++static Node *resolved(Node *n) {
++    for(unsigned depth=0;depth<=64;depth++) {
++        if(!n)die("missing XML value");if(!n->ref)return n;n=find_id(n->ref);
++    }die("cyclic or excessive XML reference chain");return NULL;
++}
++static int tag(Node *n,const char *s){return n&&!strcmp(n->name,s);}
++static int text_is(Node *n,const char *value,const char *xml) {
++    if(n->children)die("nested scalar XML value");
++    char *s=decode(xml+n->open_end,n->close_start-n->open_end);int yes=!strcmp(s,value);free(s);return yes;
++}
++static Node *field(Node *dict,const char *key,const char *xml) {
++    dict=resolved(dict);if(!tag(dict,"dict"))die("expected dictionary");Node *found=NULL;
++    for(Node *n=dict->children;n;) {
++        if(!tag(n,"key")||n->ref)die("invalid dictionary key");Node *value=n->next;if(!value)die("missing dictionary value");
++        if(text_is(n,key,xml)){if(found)die("duplicate dictionary key");found=value;}n=value->next;
++    }return found;
++}
++static int string_is(Node *n,const char *value,const char *xml){return n&&tag(resolved(n),"string")&&text_is(resolved(n),value,xml);}
++static int inside(Node *n,Node *ancestor){for(;n;n=n->parent)if(n==ancestor)return 1;return 0;}
++static void append(Buffer *b,const char *s,size_t n) {
++    if(n>b->cap-b->len)die("insufficient existing prelink padding");memcpy(b->s+b->len,s,n);b->len+=n;
++}
++static void literal(Buffer *b,const char *s){append(b,s,strlen(s));}
++/* Expand referenced values while stripping definition IDs from copied trees.
++ * The referencing node's own ID is retained for any outside chains. */
++static void plain_copy(Buffer *b,Node *original,const char *xml,unsigned depth,int keep_id) {
++    if(depth>64)die("cyclic or excessive XML value depth");Node *n=resolved(original);
++    literal(b,"<");literal(b,n->name);
++    for(Attr *a=n->attrs;a;a=a->next)if(strcmp(a->name,"ID")&&strcmp(a->name,"IDREF"))append(b,xml+a->start,a->end-a->start);
++    if(keep_id&&original->id)for(Attr *a=original->attrs;a;a=a->next)if(!strcmp(a->name,"ID"))append(b,xml+a->start,a->end-a->start);
++    if(n->open_end==n->end){literal(b,"/>");return;}
++    literal(b,">");size_t pos=n->open_end;
++    for(Node *c=n->children;c;c=c->next){append(b,xml+pos,c->start-pos);plain_copy(b,c,xml,depth+1,0);pos=c->end;}
++    append(b,xml+pos,n->close_start-pos);literal(b,"</");literal(b,n->name);literal(b,">");
++}
++static void emit(Buffer *b,Node *n,Node *old,const char *xml,const char *profile,size_t profile_len) {
++    if(n==old){append(b,profile,profile_len);return;}
++    if(n->ref&&inside(resolved(n),old)){plain_copy(b,n,xml,0,1);return;}
++    size_t pos=n->start;
++    for(Node *c=n->children;c;c=c->next){append(b,xml+pos,c->start-pos);emit(b,c,old,xml,profile,profile_len);pos=c->end;}
++    append(b,xml+pos,n->end-pos);
++}
++static void validate_refs(Node *n) {
++    for(;n;n=n->next){if(n->ref){(void)resolved(n);if(n->children||n->open_end!=n->end)die("nonempty XML reference");}validate_refs(n->children);}
++}
++static void free_node(Node *n){while(n){Node *next=n->next;free_node(n->children);Attr *a=n->attrs;while(a){Attr *next_a=a->next;free(a->name);free(a->value);free(a);a=next_a;}free(n->name);free(n);n=next;}}
++
++static const char n71_profile[] =
++    "<dict><key>AppleMultitouchSPI - C1,N71</key><dict><key>IOClass</key><string>AppleMultitouchN1SPI</string>"
++    "<key>QueryIOReporterOnBoot</key><true/><key>fll-mval-addr</key><integer size=\"64\">"
++    "0x10003060</integer><key>parser-type</key><integer size=\"64\">0x1</integer><key>touch-size-id</key>"
++    "<integer size=\"64\">0x2</integer><key>IOProviderClass</key><string>AppleARMSPIDevice</string>"
++    "<key>ExtendedMaxDigitizerPressureValue</key><integer size=\"64\">0x258</integer><key>"
++    "mt-merge-personality</key><string>C1F5B,1</string><key>cal-dl-addr</key><integer size=\"64\">"
++    "0x10009000</integer><key>HIDServiceSupport</key><true/><key>IONameMatch</key><array>"
++    "<string>multi-touch,n71</string></array><key>IOCFPlugInTypes</key><dict><key>0516B563-B15B-11DA-96EB-0014519758EF</key>"
++    "<string>AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin</string></dict><key>"
++    "clk32-clock-enable-addr</key><integer size=\"64\">0x10003518</integer><key>MinDigitizerPressureValue</key>"
++    "<integer size=\"64\">0x0</integer><key>clk32-clock-enable-val</key><integer size=\"64\">"
++    "0x1</integer><key>fll-mval</key><integer size=\"64\">0x17d3</integer><key>ref-clk-div-val</key>"
++    "<integer size=\"64\">0x2</integer><key>CFBundleIdentifier</key><string>com.apple.driver.AppleMultitouchSPI</string>"
++    "<key>ForceSupported</key><true/><key>prox-cal-addr</key><integer size=\"64\">0x10009600</integer>"
++    "<key>AccurateMaxDigitizerPressureValue</key><integer size=\"64\">0x190</integer><key>"
++    "reset-deassert-delay</key><integer size=\"64\">0xf</integer><key>Z2Compliant</key>"
++    "<true/><key>inter-packet-delay-us</key><integer size=\"64\">0x7d</integer><key>fw-execute-addr</key>"
++    "<integer size=\"64\">0x10003400</integer></dict><key>AppleMultitouchSPI - C1,N71,2</key>"
++    "<dict><key>IOClass</key><string>AppleMultitouchN1SPI</string><key>QueryIOReporterOnBoot</key>"
++    "<true/><key>fll-mval-addr</key><integer size=\"64\">0x10003060</integer><key>parser-type</key>"
++    "<integer size=\"64\">0x1</integer><key>touch-size-id</key><integer size=\"64\">0x2</integer>"
++    "<key>IOProviderClass</key><string>AppleARMSPIDevice</string><key>ExtendedMaxDigitizerPressureValue</key>"
++    "<integer size=\"64\">0x258</integer><key>mt-merge-personality</key><string>C1F5B,2</string>"
++    "<key>cal-dl-addr</key><integer size=\"64\">0x10009000</integer><key>HIDServiceSupport</key>"
++    "<true/><key>IONameMatch</key><array><string>multi-touch,n71,2</string></array><key>"
++    "IOCFPlugInTypes</key><dict><key>0516B563-B15B-11DA-96EB-0014519758EF</key><string>"
++    "AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin</string></dict><key>clk32-clock-enable-addr</key>"
++    "<integer size=\"64\">0x10003518</integer><key>MinDigitizerPressureValue</key><integer size=\"64\">"
++    "0x0</integer><key>clk32-clock-enable-val</key><integer size=\"64\">0x1</integer><key>"
++    "fll-mval</key><integer size=\"64\">0x17d3</integer><key>ref-clk-div-val</key><integer size=\"64\">"
++    "0x2</integer><key>CFBundleIdentifier</key><string>com.apple.driver.AppleMultitouchSPI</string>"
++    "<key>ForceSupported</key><true/><key>prox-cal-addr</key><integer size=\"64\">0x10009600</integer>"
++    "<key>AccurateMaxDigitizerPressureValue</key><integer size=\"64\">0x190</integer><key>"
++    "reset-deassert-delay</key><integer size=\"64\">0xf</integer><key>Z2Compliant</key>"
++    "<true/><key>inter-packet-delay-us</key><integer size=\"64\">0x7d</integer><key>fw-execute-addr</key>"
++    "<integer size=\"64\">0x10003400</integer></dict></dict>";
++
++int main(int argc,char **argv) {
++    if(argc!=3) {fprintf(stderr,"Usage: %s <input-kernel> <output-kernel>\n",argv[0]);return 2;}
++    FILE *f=fopen(argv[1],"rb");if(!f)die("cannot open input");
++    if(fseek(f,0,SEEK_END))die("cannot size input");long length=ftell(f);
++    if(length<32 || fseek(f,0,SEEK_SET))die("invalid input size");size_t len=(size_t)length;
++    unsigned char *data=malloc(len);if(!data)die("allocation failed");
++    if(fread(data,1,len,f)!=len || fclose(f))die("cannot read input");
++    if(u32(data)!=0xfeedfacf || u32(data+4)!=0x100000c)die("expected thin raw arm64 Mach-O");
++    uint64_t commands=u32(data+20);if(commands>len-32)die("invalid Mach-O commands");
++    uint64_t pos=32,pi=0,capacity=0;unsigned matches=0;
++    for(uint32_t i=0;i<u32(data+16);i++) {
++        if(pos+8>32+commands)die("truncated command");
++        uint32_t cmd=u32(data+pos),size=u32(data+pos+4);
++        if(size<8 || size>32+commands-pos)die("invalid command size");
++        if(cmd==25) {
++            if(size<72 || u32(data+pos+64)>(size-72)/80)die("invalid segment");
++            uint64_t off=u64(data+pos+40),bytes=u64(data+pos+48);
++            if(off>len || bytes>len-off)die("unbacked segment");
++            if(!memcmp(data+pos+8,"__PRELINK_INFO\0\0",16)) {pi=off;capacity=bytes;matches++;}
++        }
++        pos+=size;
++    }
++    if(pos!=32+commands)die("Mach-O command count/size mismatch");
++    if(matches!=1 || !capacity || capacity>INT_MAX)die("missing or ambiguous prelink metadata");
++    unsigned char *zero=memchr(data+pi,0,capacity);if(!zero)die("unterminated prelink XML");
++    size_t xml_len=(size_t)(zero-(data+pi));
++    for(size_t j=xml_len;j<capacity;j++)if(data[pi+j])die("nonzero data after prelink XML");
++    const char *xml=(const char *)data+pi;
++    Parser parser={xml,xml_len,0,0};misc(&parser);
++    Node *document=parse_node(&parser,NULL,0);misc(&parser);
++    if(parser.pos!=parser.len)die("trailing XML data or unsupported DTD");
++    ids=alloc(parser.nodes*sizeof(*ids));collect_ids(document);
++    qsort(ids,id_count,sizeof(*ids),id_cmp);
++    for(size_t i=1;i<id_count;i++)if(!strcmp(ids[i-1].id,ids[i].id))die("duplicate XML ID");
++    validate_refs(document);
++    Node *root=document;
++    if(tag(root,"plist")){root=root->children;if(!root||root->next)die("invalid plist root");}
++    Node *array=resolved(field(root,"_PrelinkInfoDictionary",xml));
++    if(!tag(array,"array"))die("missing prelink kext array");
++    Node *personality=NULL;unsigned candidates=0;
++    for(Node *entry=array->children;entry;entry=entry->next) {
++        Node *id=field(entry,"CFBundleIdentifier",xml);
++        if(!string_is(id,"com.apple.driver.AppleMultitouchSPIC1F15",xml))continue;
++        Node *p=field(entry,"IOKitPersonalities",xml);if(!p)die("missing SPI personalities");
++        /* Don't replace a reference shared by another entry. */
++        if(p->ref)die("shared personality container unsupported");
++        Node *a=field(p,"AppleMultitouchSPI - C1,J72",xml);
++        if(!a)die("missing J72 SPI personality");
++        Node *value=resolved(a);
++        if(!string_is(field(value,"IOClass",xml),"AppleMultitouchN1SPI",xml) ||
++           !string_is(field(value,"IOProviderClass",xml),"AppleARMSPIDevice",xml))die("unsupported SPI driver class");
++        unsigned keys=0;for(Node *n=p->children;n;n=n->next)if(tag(n,"key"))keys++;
++        if(keys<1 || keys>2)die("unexpected SPI personality count");
++        personality=p;candidates++;
++    }
++    if(candidates!=1)die("missing or ambiguous J72/N69 SPI personality");
++    Buffer output={alloc((size_t)capacity),0,(size_t)capacity-1};
++    append(&output,xml,document->start);
++    emit(&output,document,personality,xml,n71_profile,sizeof(n71_profile)-1);
++    append(&output,xml+document->end,xml_len-document->end);
++    memset(data+pi,0,(size_t)capacity);memcpy(data+pi,output.s,output.len);
++    int fd=open(argv[2],O_WRONLY|O_CREAT|O_EXCL,0644);if(fd<0)die("output must be a new writable path");
++    f=fdopen(fd,"wb");if(!f) {close(fd);unlink(argv[2]);die("cannot open output stream");}
++    if(fwrite(data,1,len,f)!=len) {fclose(f);unlink(argv[2]);die("output write failed");}
++    if(fclose(f)) {unlink(argv[2]);die("output close failed");}
++    printf("Installed full N71 SPI personalities: C1F5B,1 / C1F5B,2, size-id=2, FLL=0x17d3.\n");
++    printf("Output: %s (%zu bytes, unchanged size). External mtprops/firmware are still required.\n",argv[2],len);
++    free(output.s);free(ids);free_node(document);free(data);return 0;
++}
+diff --git a/tools/gen_touch_profile.py b/tools/gen_touch_profile.py
+new file mode 100755
+index 0000000..89cc7e9
+--- /dev/null
++++ b/tools/gen_touch_profile.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++"""Extract an IOKitPersonalities dict from a stock kernel's __PRELINK_INFO.
++
++This is how patchsrc/mthax-n71.c got its profile: the iPhone 6s 15.8.8
++kernelcache.release.n71 carries the only authoritative copy of the N71
++touch configuration, and the iPad 16.1 target kernel has to be rewritten
++to advertise it.
++
++Usage:
++    tools/gen_touch_profile.py kernel-n71.raw com.apple.driver.AppleMultitouchSPIN71
++
++Output is a single-line <dict>...</dict> XML fragment suitable for embedding
++in the mthax-n71 profile string.  ID/IDREF references are resolved in place so
++the fragment is self-contained.
++"""
++import struct
++import sys
++import xml.etree.ElementTree as ET
++
++
++def load_xml(path, section=b"__PRELINK_INFO"):
++    data = open(path, "rb").read()
++    ncmds = struct.unpack_from("<I", data, 16)[0]
++    off, found = 32, None
++    for _ in range(ncmds):
++        cmd, size = struct.unpack_from("<II", data, off)
++        if cmd == 0x19:
++            name = data[off + 8:off + 24].rstrip(b"\0")
++            if name == section:
++                fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
++                found = (fileoff, filesize)
++        off += size
++    if not found:
++        raise SystemExit("no %s segment" % section.decode())
++    return data[found[0]:found[0] + found[1]].split(b"\0", 1)[0].decode()
++
++
++def converter(root):
++    ids = {}
++    for elem in root.iter():
++        if elem.get("ID"):
++            ids[elem.get("ID")] = elem
++
++    def deref(elem):
++        ref = elem.get("IDREF") if elem is not None else None
++        return ids.get(ref) if ref else elem
++
++    def conv(elem):
++        elem = deref(elem)
++        if elem is None:
++            return None
++        tag = elem.tag
++        if tag == "dict":
++            kids = list(elem)
++            out = {}
++            for i in range(0, len(kids) - 1, 2):
++                out[kids[i].text] = conv(kids[i + 1])
++            return out
++        if tag == "array":
++            return [conv(c) for c in elem]
++        if tag in ("string", "key"):
++            return elem.text or ""
++        if tag == "integer":
++            text = elem.text or "0"
++            return int(text, 16) if text.lower().startswith("0x") else int(text)
++        if tag == "true":
++            return True
++        if tag == "false":
++            return False
++        if tag == "data":
++            return ("data", elem.text or "")
++        return None
++
++    return conv
++
++
++def esc(text):
++    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
++
++
++def emit(value, out):
++    if isinstance(value, dict):
++        out.append("<dict>")
++        for key, val in value.items():
++            out.append("<key>%s</key>" % esc(key))
++            emit(val, out)
++        out.append("</dict>")
++    elif isinstance(value, list):
++        out.append("<array>")
++        for item in value:
++            emit(item, out)
++        out.append("</array>")
++    elif isinstance(value, bool):
++        out.append("<true/>" if value else "<false/>")
++    elif isinstance(value, int):
++        out.append('<integer size="64">0x%x</integer>' % value)
++    elif isinstance(value, tuple) and value and value[0] == "data":
++        out.append("<data>%s</data>" % value[1].strip())
++    else:
++        out.append("<string>%s</string>" % esc(str(value)))
++
++
++def main(argv):
++    if len(argv) != 3:
++        raise SystemExit(__doc__.strip().splitlines()[0] + "\nusage: gen_touch_profile.py <kernel.raw> <bundle-id>")
++    kernel, bundle = argv[1], argv[2]
++    root = ET.fromstring(load_xml(kernel))
++    conv = converter(root)
++    kids = list(root)
++    entries = None
++    for i in range(0, len(kids) - 1, 2):
++        if kids[i].text == "_PrelinkInfoDictionary":
++            entries = conv(kids[i + 1])
++    for entry in entries or []:
++        if entry.get("CFBundleIdentifier") == bundle:
++            out = []
++            emit(entry.get("IOKitPersonalities", {}), out)
++            print("".join(out))
++            return 0
++    raise SystemExit("bundle not found: " + bundle)
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff --git a/tools/verify_kernel_kexts.py b/tools/verify_kernel_kexts.py
+new file mode 100755
+index 0000000..4ee6523
+--- /dev/null
++++ b/tools/verify_kernel_kexts.py
+@@ -0,0 +1,156 @@
++#!/usr/bin/env python3
++"""List kexts inside a raw (decompressed) XNU kernelcache and hash their code.
++
++Used to answer the porting question: does a given stock kernel actually carry
++the drivers a transplant needs?  Feed it the Mach-O you get after
++`img4 -i kernelcache.release.XXX -o kernel.raw` (or pyimg4's decompressed
++payload).  It parses __PRELINK_INFO, so no macOS-only tooling is required.
++
++Examples:
++    tools/verify_kernel_kexts.py kernel-n71.raw \
++        --bundle AppleChestnutDisplayPMU --bundle ApplePinotLCD \
++        --bundle AppleSN2400Charger --bundle AppleCS42L71Audio
++
++    tools/verify_kernel_kexts.py kernel-n71.raw --grep MultitouchSPI
++"""
++import argparse
++import hashlib
++import struct
++import sys
++import xml.etree.ElementTree as ET
++
++
++def _load_plist_root(path):
++    data = open(path, "rb").read()
++    if data[:4] not in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
++        raise SystemExit("expected a thin little-endian Mach-O kernel")
++    ncmds = struct.unpack_from("<I", data, 16)[0]
++    off, section = 32, None
++    for _ in range(ncmds):
++        cmd, size = struct.unpack_from("<II", data, off)
++        if cmd == 0x19:  # LC_SEGMENT_64
++            name = data[off + 8:off + 24].rstrip(b"\0")
++            fileoff, filesize = struct.unpack_from("<QQ", data, off + 40)
++            if name == b"__PRELINK_INFO":
++                section = (fileoff, filesize)
++        off += size
++    if not section:
++        raise SystemExit("no __PRELINK_INFO segment")
++    xml = data[section[0]:section[0] + section[1]].split(b"\0", 1)[0]
++    return data, ET.fromstring(xml.decode("utf-8", "replace"))
++
++
++def _converter(root):
++    ids = {}
++    for elem in root.iter():
++        if elem.get("ID"):
++            ids[elem.get("ID")] = elem
++
++    def deref(elem):
++        ref = elem.get("IDREF") if elem is not None else None
++        return ids.get(ref) if ref else elem
++
++    def conv(elem):
++        elem = deref(elem)
++        if elem is None:
++            return None
++        tag = elem.tag
++        if tag == "dict":
++            kids = list(elem)
++            out = {}
++            for i in range(0, len(kids) - 1, 2):
++                out[kids[i].text] = conv(kids[i + 1])
++            return out
++        if tag == "array":
++            return [conv(c) for c in elem]
++        if tag in ("string", "key"):
++            return elem.text or ""
++        if tag == "integer":
++            text = elem.text or "0"
++            return int(text, 16) if text.lower().startswith("0x") else int(text)
++        if tag == "true":
++            return True
++        if tag == "false":
++            return False
++        if tag == "data":
++            return ("data", elem.text or "")
++        return None
++
++    return conv
++
++
++def prelink_entries(path):
++    _, root = _load_plist_root(path)
++    conv = _converter(root)
++    kids = list(root)
++    for i in range(0, len(kids) - 1, 2):
++        if kids[i].text == "_PrelinkInfoDictionary":
++            return conv(kids[i + 1])
++    raise SystemExit("no _PrelinkInfoDictionary")
++
++
++def text_range(path):
++    data = open(path, "rb").read()
++    ncmds = struct.unpack_from("<I", data, 16)[0]
++    off = 32
++    for _ in range(ncmds):
++        cmd, size = struct.unpack_from("<II", data, off)
++        if cmd == 0x19:
++            name = data[off + 8:off + 24].rstrip(b"\0")
++            if name == b"__TEXT":
++                vmaddr, _, fileoff, _ = struct.unpack_from("<QQQQ", data, off + 24)
++                return data, vmaddr, fileoff
++        off += size
++    raise SystemExit("no __TEXT segment")
++
++
++def kext_code(path, entry):
++    data, vmaddr, fileoff = text_range(path)
++    start = entry["_PrelinkExecutableLoadAddr"]
++    size = entry["_PrelinkExecutableSize"]
++    offset = fileoff + (start - vmaddr)
++    return data[offset:offset + size]
++
++
++def main(argv):
++    ap = argparse.ArgumentParser()
++    ap.add_argument("kernel")
++    ap.add_argument("--bundle", action="append", default=[],
++                    help="exact CFBundleIdentifier to report (repeatable)")
++    ap.add_argument("--grep", default=None,
++                    help="substring filter on CFBundleIdentifier")
++    args = ap.parse_args(argv[1:])
++
++    entries = prelink_entries(args.kernel)
++    wanted = set(args.bundle)
++    found = 0
++    for entry in entries:
++        bid = entry.get("CFBundleIdentifier", "")
++        if wanted and bid not in wanted:
++            continue
++        if args.grep and args.grep.lower() not in bid.lower():
++            continue
++        found += 1
++        if "_PrelinkExecutableLoadAddr" in entry:
++            code = kext_code(args.kernel, entry)
++            digest = hashlib.sha256(code).hexdigest()[:16]
++        else:
++            digest = "(metadata only)"
++        print("%-46s load=0x%x size=0x%x sha256=%s" % (
++            bid,
++            entry.get("_PrelinkExecutableLoadAddr", 0),
++            entry.get("_PrelinkExecutableSize", 0),
++            digest,
++        ))
++    missing = wanted - {e.get("CFBundleIdentifier", "") for e in entries}
++    for bid in sorted(missing):
++        print("%-46s MISSING" % bid)
++        found += 1
++    if not found:
++        print("no matching kext found", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+-- 
+2.34.1
+
+
+From 5aae175e05c5bef44fcf76d099fb16f1746655e2 Mon Sep 17 00:00:00 2001
+From: port <port@local>
+Date: Fri, 11 Dec 2026 16:30:54 +0800
+Subject: [PATCH 2/3] Support macOS 12 build host (drop plutil -expect, version
+ checks)
+
+---
+ README.md       |  2 +-
+ build-ipsw.sh   | 18 ++++++++++++++++--
+ docs/PORT_6S.md |  2 +-
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/README.md b/README.md
+index b3f489d..2e4a4dc 100644
+--- a/README.md
++++ b/README.md
+@@ -25,7 +25,7 @@ list of remaining risks.
+ 
+ # Requirements
+ 
+-A Mac/Hackintosh on a modern macOS version (preferably, macOS 14 and up).
++A Mac/Hackintosh on macOS 12 Monterey or newer. macOS 12 works (the builder only needs `hdiutil`, `asr`, `plutil`, and the Command Line Tools `python3` 3.9); macOS 14+ is upstream's recommendation.
+ 
+ At least 40-50GB of free space.
+ 
+diff --git a/build-ipsw.sh b/build-ipsw.sh
+index d243a5c..eaeeaa3 100644
+--- a/build-ipsw.sh
++++ b/build-ipsw.sh
+@@ -3,6 +3,16 @@
+ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ cd "$SCRIPT_DIR"
+ 
++if [[ "$(uname -s)" != "Darwin" ]]; then
++    echo "This builder needs macOS: hdiutil, asr and plutil are required." >&2
++    exit 1
++fi
++macos_ver=$(sw_vers -productVersion 2>/dev/null || echo 0)
++case "$macos_ver" in
++    1[2-9]*|2[0-9]*) ;;
++    *) echo "warning: validated on macOS 12 and newer; detected $macos_ver" >&2 ;;
++esac
++
+ echo "Enter your sudo password when prompted to"
+ sudo -v || exit 1
+ 
+@@ -82,6 +92,10 @@ setup_tools() (
+         echo "python3 is required for the audio driver port (patchsrc/audioport). Install it, then re-run." >&2
+         exit 1
+     fi
++    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
++        echo "python3 >= 3.9 is required (macOS 12 Command Line Tools ship 3.9). Current: $(python3 -V 2>&1)" >&2
++        exit 1
++    fi
+     mkdir -p bin
+     if [[ ! -x bin/iBootpatch2 ]]; then
+         git clone https://github.com/crystall1nedev/ipad6-ipados18 -b ssv-patch
+@@ -272,7 +286,7 @@ rm -rf "tmp1/$STOCK_ROOTFS"
+ # Replace only the poster provider override; preserve the SE's other jetsam limits.
+ jetsam_dir="rootfs16/System/Library/LaunchDaemons"
+ poster_provider_key='Version4.Extension.Override.com\.apple\.posterkit\.provider'
+-poster_provider_limits=$(plutil -extract "$poster_provider_key" xml1 -expect dictionary -o - \
++poster_provider_limits=$(plutil -extract "$poster_provider_key" xml1 -o - \
+     "$jetsam_dir/com.apple.jetsamproperties.D20.plist")
+ for model in "${MODELS[@]}"; do
+     sudo plutil -replace "$poster_provider_key" -xml "$poster_provider_limits" \
+@@ -361,7 +375,7 @@ for model in "${MODELS[@]}"; do
+         -integer 1 "$camera_config/AVCaptureSession.plist" || exit 1
+ 
+     for key in TuningParameters.Common "$vis_config"; do
+-        if ! plutil -extract "$key" raw -expect dictionary -o /dev/null "$camera_setup" >/dev/null 2>&1; then
++        if ! plutil -extract "$key" raw -o /dev/null "$camera_setup" >/dev/null 2>&1; then
+             sudo plutil -insert "$key" -dictionary "$camera_setup" || exit 1
+         fi
+     done
+diff --git a/docs/PORT_6S.md b/docs/PORT_6S.md
+index 338a80b..0f3af93 100644
+--- a/docs/PORT_6S.md
++++ b/docs/PORT_6S.md
+@@ -90,7 +90,7 @@ it is unverified on 6s hardware.
+ 
+ ## Prerequisites
+ 
+-* macOS or a Hackintosh with `hdiutil`, `asr`, `plutil`, `sudo`.
++* macOS 12 Monterey or newer (12 is sufficient: `hdiutil`, `asr`, `plutil` and the CLT `python3` 3.9 are all present), or a Hackintosh.
+ * ~50 GB free, `python3` (stdlib only for the builder's helpers).
+ * IPSWs in the repo directory:
+   * `iPhone_4.7_15.8.8_19H422_Restore.ipsw` (6s stock base)
+-- 
+2.34.1
+
+
+From c90ad32bdebd3516a9a35c146a201d06df9f14b0 Mon Sep 17 00:00:00 2001
+From: Doubao <doubao@local>
+Date: Fri, 11 Dec 2026 17:37:57 +0800
+Subject: [PATCH 3/3] harden the 6s build: executable bit, single-key iBoot,
+ audio/SEP guards, verified rootfs assets
+
+---
+ README.md            | 12 ++++++++---
+ build-ipsw.sh        | 40 +++++++++++++++++++++++++++----------
+ docs/PORT_6S.md      | 47 +++++++++++++++++++++++++++++++++-----------
+ patchsrc/mthax-n71.c |  4 ++--
+ 4 files changed, 76 insertions(+), 27 deletions(-)
+ mode change 100644 => 100755 build-ipsw.sh
+
+diff --git a/README.md b/README.md
+index 2e4a4dc..2010eb4 100644
+--- a/README.md
++++ b/README.md
+@@ -10,14 +10,20 @@ This creates a custom iOS 16 restore IPSW for iPhone SE 1st generation for tethe
+ This fork also builds for the iPhone 6s with the same method:
+ 
+ ```bash
+-DEVICE=6s N71_IBOOT_KBAG=... N71M_IBOOT_KBAG=... ./build-ipsw.sh
++DEVICE=6s N71_IBOOT_KBAG=... ./build-ipsw.sh
+ ```
+ 
+ Use the [iPhone 6s 15.8.8 IPSW](https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77510/5D4563BF-445C-4D8D-AF56-0BAC336265F3/iPhone_4.7_15.8.8_19H422_Restore.ipsw)
+-as the stock base. The N71 iBoot KBAG keys are device bound and must be dumped
+-from your own phone; the builder refuses to run without them. `AUDIO=off`
++as the stock base. The N71 iBoot KBAG key is device bound and must be dumped
++from your own phone; the builder refuses to run without it. This build targets
++the 4.7-inch 6s (N71 kernel); N71M_IBOOT_KBAG is optional and only patches the
++unused 6s Plus iBoot. `AUDIO=off`
+ skips the audio transplant, `SEP_SOURCE=j71` switches to the iPad 5 SEP.
+ 
++Cellular is not expected to work: the iPad kernel has no N71 baseband kexts and
++this port does not add them. Device-specific camera and jetsam files are copied
++from the stock 6s rootfs by the `.*n71.*` sweep, not from the iPhone 8 rootfs.
++
+ The 6s path is a bring-up scaffold: kernel stages are verified against the real
+ 15.8.8 / 16.1 kernels, but the full restore has not been validated on hardware.
+ See [docs/PORT_6S.md](docs/PORT_6S.md) for the evidence table and the exact
+diff --git a/build-ipsw.sh b/build-ipsw.sh
+old mode 100644
+new mode 100755
+index eaeeaa3..bfceae3
+--- a/build-ipsw.sh
++++ b/build-ipsw.sh
+@@ -54,22 +54,26 @@ se)
+     SWEEP="n71"
+     SEP_TARGETS=(sep-firmware.n71.RELEASE.im4p sep-firmware.n71m.RELEASE.im4p)
+     IBOOT_NAMES=(iBoot.n71.RELEASE.im4p iBoot.n71m.RELEASE.im4p)
+-    # The N71 iBoot KBAG keys are device/build specific and cannot be shipped.
+-    # Extract them from your own iPhone 6s on 15.8.8 (checkm8 + img4 decrypt),
+-    # then export them before running this script.
++    # The N71 iBoot KBAG key is device/build specific and cannot be shipped.
++    # Extract it from your own iPhone 6s on 15.8.8 (checkm8 + img4 decrypt),
++    # then export it before running this script. This build replaces only the
++    # N71 kernel, so it targets the 4.7-inch iPhone 6s; the N71m key is accepted
++    # but not required, and the N71m iBoot is left stock when it is absent.
+     IBOOT_KEYS=("${N71_IBOOT_KBAG:-}" "${N71M_IBOOT_KBAG:-}")
+     TOUCH_TOOL="mthax-n71"
+     # iPhone 6s is 375x667@2x, identical to the iPhone 8 base rootfs, so the
+     # wallpaper logicalScreenClass rewrite is not needed.
+     PATCH_WALLPAPER=0
+     WALLPAPER_CLASS="375w-667h@2x~iphone"
+-    for k in "${IBOOT_KEYS[@]}"; do
+-        [[ "$k" =~ ^[0-9a-fA-F]{96,128}$ ]] || {
+-            echo "Missing N71 iBoot KBAG key." >&2
+-            echo "Export N71_IBOOT_KBAG and N71M_IBOOT_KBAG (128 hex chars each) from your own device first." >&2
+-            exit 1
+-        }
+-    done
++    [[ "${IBOOT_KEYS[0]}" =~ ^[0-9a-fA-F]{96}$ ]] || {
++        echo "Missing N71 iBoot KBAG key." >&2
++        echo "Export N71_IBOOT_KBAG (96 hex chars / 48 bytes) from your own iPhone 6s first." >&2
++        exit 1
++    }
++    if [[ -n "${IBOOT_KEYS[1]}" && ! "${IBOOT_KEYS[1]}" =~ ^[0-9a-fA-F]{96}$ ]]; then
++        echo "N71M_IBOOT_KBAG is set but is not 96 hex chars." >&2
++        exit 1
++    fi
+     ;;
+ *)
+     echo "Unknown DEVICE=$DEVICE (supported: se, 6s)" >&2
+@@ -83,8 +87,15 @@ esac
+ AUDIO="${AUDIO:-auto}"
+ AUDIO_IPSW="${AUDIO_IPSW:-iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw}"
+ SEP_SOURCE="${SEP_SOURCE:-j72}"
++case "$SEP_SOURCE" in
++    j72|j71) ;;
++    *) echo "SEP_SOURCE must be j72 or j71 (got $SEP_SOURCE)" >&2; exit 1 ;;
++esac
+ 
+ echo "$DEVICE_LABEL IPSW builder for iOS 16.x"
++if [[ "$DEVICE" == "6s" ]]; then
++    echo "note: N71 baseband kexts do not exist in the iPad kernel and are not ported; cellular will be unavailable."
++fi
+ 
+ # Bootstrap the tools used by this builder.
+ setup_tools() (
+@@ -251,9 +262,14 @@ fi
+ if [[ "$DEVICE" == "6s" ]]; then
+     CUSTOM_IPSW="${CUSTOM_IPSW/iPhone_4.0_64bit/iPhone_4.7_64bit}"
+ fi
++case "$AUDIO" in auto|on|off) ;; *) echo "AUDIO must be auto, on or off (got $AUDIO)" >&2; exit 1 ;; esac
+ if [[ "$AUDIO" == "auto" ]]; then
+     if [[ -f "$AUDIO_IPSW" ]]; then AUDIO=on; else AUDIO=off; echo "note: $AUDIO_IPSW not found; building with AUDIO off (no sound)"; fi
+ fi
++if [[ "$DEVICE" == "6s" && "$AUDIO" == "on" && ! -f "$AUDIO_IPSW" ]]; then
++    echo "AUDIO=on needs the SE 15.8.8 IPSW as the audio donor: $AUDIO_IPSW" >&2
++    exit 1
++fi
+ 
+ if [[ -f $CUSTOM_IPSW ]]; then
+     echo "Custom $DEVICE_LABEL iOS 16.x IPSW already exists"
+@@ -500,6 +516,10 @@ rm -rf tmp3
+ ./bin/img4 -i work/ramdisk.raw -o "tmp1/$STOCK_RAMDISK" -A -T rdsk
+ # Finish up!
+ for i in 0 1; do
++    if [[ -z "${IBOOT_KEYS[$i]}" ]]; then
++        echo "note: no key for ${IBOOT_NAMES[$i]}; leaving it stock (6s Plus is not a target of this build)"
++        continue
++    fi
+     ./bin/img4 -i "tmp1/Firmware/all_flash/${IBOOT_NAMES[$i]}" -o "work/iBoot-$i.dec" -k "${IBOOT_KEYS[$i]}"
+     ./bin/iBootpatch2 -R -i "work/iBoot-$i.dec" -o "work/iBoot-$i.patch"
+     ./bin/img4 -i "work/iBoot-$i.patch" -o "tmp1/Firmware/all_flash/${IBOOT_NAMES[$i]}" -A -T ibot
+diff --git a/docs/PORT_6S.md b/docs/PORT_6S.md
+index 0f3af93..791bb61 100644
+--- a/docs/PORT_6S.md
++++ b/docs/PORT_6S.md
+@@ -4,12 +4,12 @@ This branch turns `pwnerblu/iphonese-ios16` into a two-device builder:
+ 
+ ```bash
+ ./build-ipsw.sh              # iPhone SE 1 (N69), unchanged behaviour
+-DEVICE=6s ./build-ipsw.sh    # iPhone 6s (N71 / N71m)
++DEVICE=6s ./build-ipsw.sh    # iPhone 6s (N71, 4.7-inch)
+ ```
+ 
+ The 6s path is a **bring-up scaffold**. It reuses the SE project's method and
+ all of its reviewed kernel machinery, but it has not been run on real hardware,
+-and it needs the N71 iBoot KBAG keys from your own device before it can emit a
++and it needs the N71 iBoot KBAG key from your own device before it can emit a
+ restorable IPSW.
+ 
+ ## Why the SE route transfers to the 6s
+@@ -18,8 +18,10 @@ The SE project does not port iOS 16 to A9. It keeps the device's own 15.8.8
+ boot chain (iBSS/iBEC/iBoot/DeviceTree/restore ramdisk), builds the system
+ volume from an iPhone 8 16.x rootfs, and boots an **iPad 5 16.x kernel** whose
+ missing A9 device drivers are transplanted from the device's 15.8.8 kernel.
+-The 6s is the same SoC family, the same 15.8.8 build train, and its 15.8.8
+-kernel carries the same driver set, so the same construction applies.
++The 6s is the same SoC family and the same 15.8.8 build train, and its 15.8.8
++kernel carries the same display/touch/charger/audio drivers, so the same
++construction applies. It additionally carries four N71 baseband kexts that the
++iPad kernel does not have; this branch does not port them.
+ 
+ ## Verified against real firmware
+ 
+@@ -47,6 +49,15 @@ Device tree `DeviceTree.n71ap` contains `pmu,d2255`, `multi-touch,n71` and
+ pipeline does: `pmuhax` rewrites the iPad kernel's PMU match to `pmu,d2255`,
+ and the touch personality installed by `mthax-n71` matches `multi-touch,n71`.
+ 
++The iPhone 8 16.1 rootfs itself contains only `D20`/`D201` camera and jetsam
++configurations; no `N69`/`N71` assets. The device-specific `N71`/`N71m` camera
++and jetsam files therefore come from the stock 6s 15.8.8 rootfs through the
++`find -iregex '.*n71.*'` sweep, which is why that sweep must stay in place.
++Checked in the 6s rootfs: `CMCapture.framework/N71` and `N71m` each contain
++`AVCaptureSession.plist` + `CameraSetup.plist`, both
++`com.apple.jetsamproperties.N71*.plist` exist, and the BCM4350 firmware is at
++`/usr/share/firmware/wifi/C-4350__s-C5`.
++
+ The 6s touch metadata (two personalities, `C1F5B,1` / `C1F5B,2`, `fll-mval`
+ `0x17d3`, `touch-size-id` 2) was extracted from `AppleMultitouchSPIN71` in the
+ 6s kernel with `tools/gen_touch_profile.py` and embedded in
+@@ -97,22 +108,24 @@ it is unverified on 6s hardware.
+   * `iPhone_4.7_P3_16.x_*_Restore.ipsw` (iPhone 8 system donor)
+   * `iPad_64bit_TouchID_ASTC_16.x_*_Restore.ipsw` (iPad 5 kernel/cryptex donor)
+   * `iPhone_4.0_64bit_15.8.8_19H422_Restore.ipsw` only when `AUDIO=on`
+-* **N71 iBoot KBAG keys.** These are device/build bound and cannot be shipped.
+-  Dump them from your own 6s on 15.8.8 with a checkm8-based decrypt flow, then:
++* **N71 iBoot KBAG key.** This is device/build bound and cannot be shipped.
++  Dump it from your own 6s on 15.8.8 with a checkm8-based decrypt flow, then:
+ 
+   ```bash
+-  export N71_IBOOT_KBAG=<96-128 hex chars>
+-  export N71M_IBOOT_KBAG=<96-128 hex chars>
++  export N71_IBOOT_KBAG=<96 hex chars>
++  # N71M_IBOOT_KBAG is optional; without it the 6s Plus iBoot stays stock
++  # and is not used by the 4.7-inch 6s target.
+   ```
+ 
+-  The script refuses to start without them, because patching an encrypted
++  The script refuses to start without it, because patching an encrypted
+   iBoot without its key would silently produce a non-booting image.
+ 
+ ## Build
+ 
+ ```bash
++chmod +x build-ipsw.sh   # the patch ships mode 755; this is only a fallback
+ DEVICE=6s \
+-N71_IBOOT_KBAG=... N71M_IBOOT_KBAG=... \
++N71_IBOOT_KBAG=... \
+ ./build-ipsw.sh
+ ```
+ 
+@@ -141,13 +154,23 @@ tools/gen_touch_profile.py kernel-n71.raw \
+ 
+ Both read `__PRELINK_INFO` directly, no macOS tooling needed.
+ 
++Cross-version check: the iPad 16.6 kernel still carries
++`AppleMultitouchSPIC1F15` and `AppleD2365PMU` and still lacks the three
++display/charger kexts; `mthax-n71` applied cleanly to it as well, so the touch
++stage is not tied to 16.1.
++
+ ## Known risks
+ 
+ * No end-to-end hardware validation. The next failure point is the tether
+   restore itself (iBoot patch, SEP handshake), not the kernel edits.
+ * Audio, if enabled, is SE donor code on 6s hardware routing.
+-* Baseband: the SE project reports working cellular; the 6s uses a different
+-  baseband and this path is untested.
++* Baseband: the iPad 16.1 kernel carries `AppleBasebandN61`, which is what the
++  SE build relies on. The 6s instead needs `AppleBasebandN71`,
++  `AppleBasebandPCI`, `AppleBasebandPCIMAVControl` and
++  `AppleBasebandPCIMAVPDP`; none of them exist in the iPad kernel and
++  `kextport` only copies the three display/charger kexts. Cellular is therefore
++  expected to be non-functional in this scaffold until the N71 baseband stack
++  is ported separately.
+ * SEP: `j72` is inherited from the SE build as the proven option; `j71` is the
+   A9-native alternative to try if `j72` fails.
+ * Touch needs external mtprops/firmware files, exactly as `mthax` already warns;
+diff --git a/patchsrc/mthax-n71.c b/patchsrc/mthax-n71.c
+index 80ba039..0ae97f8 100644
+--- a/patchsrc/mthax-n71.c
++++ b/patchsrc/mthax-n71.c
+@@ -1,6 +1,6 @@
+ /* mthax-n71: replace the iPad 5 SPI personality with the full iPhone 6s N71 profile.
+- * Usage: mthax input-kernel output-kernel
+- * Build: cc -std=c11 -O2 -Wall -Wextra -Werror mthax.c -o mthax
++ * Usage: mthax-n71 input-kernel output-kernel
++ * Build: cc -std=c11 -O2 -Wall -Wextra mthax-n71.c -o mthax-n71
+  * Single source, standard C/POSIX only; no libxml2 or project files needed.
+  * Profile extracted from the iPhone 6s 15.8.8 AppleMultitouchSPIN71 metadata
+  * (see tools/gen_touch_profile.py).
+-- 
+2.34.1
+

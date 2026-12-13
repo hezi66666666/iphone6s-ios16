@@ -1,0 +1,618 @@
+diff --git a/README.md b/README.md
+index bd647f6..d0bdcc6 100644
+--- a/README.md
++++ b/README.md
+@@ -4,12 +4,26 @@ A command-line builder and tethered installer for iOS 16.7.16 (20H392) on
+ the **Samsung A9 iPhone 6s Plus** (`iPhone8,2`, `N66AP`). It uses verified
+ official IPSWs and captures the phone's own SEP and signing ticket.
+ 
++> **Experimental TSMC path:** `./n66map.sh` selects the in-tree
++> `n66map-20H392` research target for `N66mAP` (TSMC A9, CPID `0x8003`).
++> Upstream has **not booted this target on a TSMC phone**, and this build
++> skips the radio, 5.5-inch extras and Phone app stages. Use it only for
++> board-level bring-up; `./n66ap.sh` remains the verified path.
++
+ ```sh
+ git clone https://github.com/Peterdobby/6sp-iOS-16.git
+ cd 6sp-iOS-16
+ ./n66ap.sh
+ ```
+ 
++For a TSMC board, put the three IPSWs named by
++`vendor/plusra1n/profiles/targets/n66map-20H392/sources.lock.json` in one
++folder and run:
++
++```sh
++./n66map.sh full --firmware-dir /path/to/official-ipsws
++```
++
+ For four locally downloaded official IPSWs:
+ 
+ ```sh
+diff --git a/n66map.sh b/n66map.sh
+new file mode 100755
+index 0000000..f049da3
+--- /dev/null
++++ b/n66map.sh
+@@ -0,0 +1,7 @@
++#!/bin/sh
++# Experimental TSMC (N66mAP) entry point. The upstream profile has not been
++# run on a TSMC phone; keep n66ap.sh for the verified Samsung path.
++set -eu
++ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++export N66_BOARD=n66map
++exec "$ROOT/n66ap.sh" "$@"
+diff --git a/scripts/n66_boot_installed.py b/scripts/n66_boot_installed.py
+index 48cce89..3fb07d6 100644
+--- a/scripts/n66_boot_installed.py
++++ b/scripts/n66_boot_installed.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Import and boot the device-bound N66AP 20H392 bundle from a verified port."""
++"""Import and boot the device-bound N66/N66m 20H392 bundle from a verified port."""
+ 
+ from __future__ import annotations
+ 
+@@ -18,7 +18,13 @@ from pathlib import Path
+ 
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+-DEFAULT_BUNDLE = Path(os.environ.get("N66AP_BOOT_BUNDLE", str(ROOT / "build/n66ap-20H392-boot")))
++BOARD = os.environ.get("N66_BOARD", "n66ap").strip().lower()
++if BOARD not in ("n66ap", "n66map"):
++    raise SystemExit("N66_BOARD must be n66ap (Samsung) or n66map (TSMC)")
++MODEL = BOARD
++CPID = "0x8000" if BOARD == "n66ap" else "0x8003"
++BOARD_LABEL = "N66AP" if BOARD == "n66ap" else "N66mAP"
++DEFAULT_BUNDLE = Path(os.environ.get("N66AP_BOOT_BUNDLE", str(ROOT / f"build/{BOARD}-20H392-boot")))
+ IMAGES = (
+     "iBSS.img4",
+     "iBEC.img4",
+@@ -45,18 +51,25 @@ def check_bundle(folder: Path) -> dict:
+         "stage": "ios16",
+         "version": "16.7.16",
+         "real_product": "iPhone8,2",
+-        "real_model": "n66ap",
+-        "cpid": "0x8000",
++        "real_model": MODEL,
++        "cpid": CPID,
+         "root_volume": "/dev/disk1s8",
+-        "kernel_raw_sha256": KERNEL_RAW_SHA256,
+     }
++    if BOARD == "n66ap":
++        required["kernel_raw_sha256"] = KERNEL_RAW_SHA256
++    else:
++        # The TSMC target is research-grade and has no pinned kernel hash yet.
++        raw = str(receipt.get("kernel_raw_sha256") or "")
++        if len(raw) != 64 or any(c not in "0123456789abcdef" for c in raw.lower()):
++            raise ValueError("TSMC bundle has no usable kernel_raw_sha256")
++        print(f"[!] Research target: accepting unpinned {BOARD_LABEL} kernel {raw[:12]}")
+     for key, expected in required.items():
+         if receipt.get(key) != expected:
+             raise ValueError(f"Bundle {key} is {receipt.get(key)!r}; expected {expected!r}")
+     if not str(receipt.get("boot_args", "")).startswith("rd=disk1s8 "):
+         raise ValueError("Bundle does not boot disk1s8")
+     if set(receipt.get("images", {})) != set(IMAGES):
+-        raise ValueError("Bundle image list differs from the verified N66AP boot set")
++        raise ValueError(f"Bundle image list differs from the verified {BOARD_LABEL} boot set")
+     for name in IMAGES:
+         path = folder / name
+         expected_hash = receipt["images"][name].get("sha256")
+@@ -81,7 +94,7 @@ def import_bundle(source: Path, destination: Path, gaster: Path, replace: bool)
+         shutil.copy2(gaster, tmp / "gaster")
+         (tmp / "bridge.json").write_text(json.dumps({
+             "schema": 1,
+-            "source": "Plusra1n n66ap-20H392 plus N66 Mav13 graft",
++            "source": f"Plusra1n {BOARD}-20H392 plus N66 Mav13 graft",
+             "source_commit": SOURCE_COMMIT,
+             "gaster_sha256": sha256(tmp / "gaster"),
+             "receipt_sha256": sha256(tmp / "receipt.json"),
+@@ -95,7 +108,7 @@ def import_bundle(source: Path, destination: Path, gaster: Path, replace: bool)
+             print(f"Previous bundle retained at {backup}")
+         tmp.rename(destination)
+ 
+-    print(f"Imported N66AP {receipt['version']} boot bundle: {destination}")
++    print(f"Imported {BOARD_LABEL} {receipt['version']} boot bundle: {destination}")
+     print("Device-bound IMG4 files are local build artifacts; keep the bundle private.")
+ 
+ 
+@@ -120,10 +133,11 @@ def run_checked(command: list[str], label: str, timeout: int = 120) -> str:
+ 
+ 
+ def query_dfu(irecovery: str, receipt: dict) -> str:
+-    output = run_checked([irecovery, "-i", receipt["ecid"], "-q"], "Checking N66AP DFU identity", 10)
++    output = run_checked([irecovery, "-i", receipt["ecid"], "-q"],
++                         f"Checking {BOARD_LABEL} DFU identity", 10)
+     fields = dict(line.split(": ", 1) for line in output.splitlines() if ": " in line)
+-    expected = {"CPID": "0x8000", "BDID": "0x06", "MODE": "DFU",
+-                "PRODUCT": "iPhone8,2", "MODEL": "n66ap"}
++    expected = {"CPID": CPID, "BDID": "0x06", "MODE": "DFU",
++                "PRODUCT": "iPhone8,2", "MODEL": MODEL}
+     for key, value in expected.items():
+         if fields.get(key) != value:
+             raise RuntimeError(f"Connected device {key}={fields.get(key)!r}; expected {value!r}")
+@@ -197,7 +211,7 @@ def boot(folder: Path, plan: bool, wait_seconds: int, require_baseband: bool = T
+     folder = folder.resolve()
+     receipt = check_import(folder)
+     if platform.system() != "Darwin":
+-        raise RuntimeError("This device-bound N66AP boot chain currently requires macOS")
++        raise RuntimeError(f"This device-bound {BOARD_LABEL} boot chain currently requires macOS")
+     irecovery = shutil.which("irecovery")
+     if not irecovery:
+         raise FileNotFoundError("irecovery is not installed")
+diff --git a/scripts/n66_full_cli.py b/scripts/n66_full_cli.py
+index 4ae1dee..166d532 100644
+--- a/scripts/n66_full_cli.py
++++ b/scripts/n66_full_cli.py
+@@ -1,5 +1,10 @@
+ #!/usr/bin/env python3
+-"""Build, install and tether-boot iOS 16.7.16 on iPhone 6s Plus N66AP."""
++"""Build, install and tether-boot iOS 16.7.16 on iPhone 6s Plus N66AP or N66mAP.
++
++Select the board with N66_BOARD=n66ap (Samsung, default) or N66_BOARD=n66map
++(TSMC). The N66mAP path is research-grade: the upstream profile has not been
++run on a TSMC phone yet, so keep the default unless you are testing it.
++"""
+ 
+ from __future__ import annotations
+ 
+@@ -25,7 +30,13 @@ from pathlib import Path
+ 
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+-TARGET = "n66ap-20H392"
++BOARD = os.environ.get("N66_BOARD", "n66ap").strip().lower()
++if BOARD not in ("n66ap", "n66map"):
++    raise SystemExit("N66_BOARD must be n66ap (Samsung) or n66map (TSMC)")
++BOARD_LABEL = "N66AP" if BOARD == "n66ap" else "N66mAP"
++MODEL = BOARD
++CPID = "0x8000" if BOARD == "n66ap" else "0x8003"
++TARGET = f"{BOARD}-20H392"
+ ENGINE_COMMIT = "e7445866a07d06470c9c1cc85aa1c8f2401da493"
+ D21_NAME = "iPhone_5.5_P3_16.7.16_20H392_Restore.ipsw"
+ D21_SHA1 = "4df8ecb5b3db4c0d64ab3c910657ab5520fb9379"
+@@ -33,7 +44,7 @@ D21_URL = ("https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-76738/"
+            "B6C604B4-548E-401F-BBFF-916E3FFDF235/" + D21_NAME)
+ STOCK_NAME = "iPhone_5.5_15.8.8_19H422_Restore.ipsw"
+ STOCK_SHA1 = "e44b9964d6a1cdaf8f3ed5d1675959da806301cf"
+-LOCAL_EXISTING_BUNDLE = ROOT.parent / "upstream/build/n66ap-20H392-boot"
++LOCAL_EXISTING_BUNDLE = ROOT.parent / f"upstream/build/{TARGET}-boot"
+ 
+ 
+ def ask_yes_no(question: str, input_fn=None) -> bool:
+@@ -85,7 +96,7 @@ def workspace_path(requested: Path, required_gib: int) -> Path:
+         print(f"Creating APFS workspace: {bundle}")
+         bundle.parent.mkdir(parents=True, exist_ok=True)
+         subprocess.run(["hdiutil", "create", "-size", "96g", "-fs", "APFS", "-type",
+-                        "SPARSEBUNDLE", "-volname", "N66APCLI", str(bundle)], check=True)
++                        "SPARSEBUNDLE", "-volname", f"{BOARD.upper()}CLI", str(bundle)], check=True)
+     mount.mkdir(parents=True, exist_ok=True)
+     mounted = subprocess.run(["mount"], capture_output=True, text=True, check=True).stdout
+     if f" on {mount} (apfs" not in mounted:
+@@ -122,7 +133,7 @@ def attach_image_in_private_tmp(project, image: Path, _mountpoint: Path, *, read
+ class Flow:
+     def __init__(self, args: argparse.Namespace):
+         if platform.system() != "Darwin":
+-            raise RuntimeError("This verified N66AP pipeline currently requires macOS")
++            raise RuntimeError(f"This verified {BOARD_LABEL} pipeline currently requires macOS")
+         if sys.version_info < (3, 10):
+             raise RuntimeError("Python 3.10 or newer is required")
+         self.workspace = workspace_path(args.workspace, 0)
+@@ -131,10 +142,10 @@ class Flow:
+         self.existing_bundle = (args.existing_bundle.expanduser().resolve()
+                                 if args.existing_bundle else LOCAL_EXISTING_BUNDLE)
+         self._plus_ipsw: Path | None = None
+-        self._images: tuple[Path, Path] | None = None
++        self._images: tuple[Path, Path | None] | None = None
+         self.artifacts = self.workspace / "artifacts"
+         self.artifacts.mkdir(parents=True, exist_ok=True)
+-        self.status_file = self.workspace / "n66ap-flow.json"
++        self.status_file = self.workspace / f"{BOARD}-flow.json"
+         self.status = json.loads(self.status_file.read_text()) if self.status_file.exists() else {
+             "schema": 1, "target": TARGET, "steps": {}}
+         if (self.status.get("schema"), self.status.get("target")) != (1, TARGET):
+@@ -142,6 +153,7 @@ class Flow:
+         if self.firmware_dir is None and self.status.get("firmware_dir"):
+             self.firmware_dir = Path(self.status["firmware_dir"])
+         os.environ["PATH"] = str(self.engine / "Darwin") + os.pathsep + os.environ["PATH"]
++        os.environ["N66_BOARD"] = BOARD
+         os.environ["N66AP_BOOT_BUNDLE"] = str(self.artifacts / "boot")
+ 
+     def save(self, name: str) -> None:
+@@ -366,16 +378,21 @@ class Flow:
+             raise RuntimeError("Kernel graft requires pyimg4==0.8.9")
+         return python
+ 
+-    def firmware_images(self) -> tuple[Path, Path]:
+-        if self._images and all(path.is_file() for path in self._images):
++    def firmware_images(self) -> tuple[Path, Path | None]:
++        if self._images and all(path is None or path.is_file() for path in self._images):
+             return self._images
+         stock = self.source(STOCK_NAME)
+-        plus = self.plus_ipsw()
+         if not stock.is_file():
+             raise RuntimeError("The stock N66 IPSW is missing; run Prepare first")
+         sys.path.insert(0, str(ROOT / "scripts"))
+         from n66_extract_os import extract
+-        native_dmg = extract(stock, self.artifacts / "firmware", "n66ap", "19H422", STOCK_SHA1)
++        native_dmg = extract(stock, self.artifacts / "firmware", BOARD, "19H422", STOCK_SHA1)
++        if BOARD == "n66map":
++            # The TSMC target uses the same stock OS image; the Plus IPSW is
++            # only needed by the (separate) 5.5-inch extras stage.
++            self._images = (native_dmg, None)
++            return self._images
++        plus = self.plus_ipsw()
+         plus_dmg = extract(plus, self.artifacts / "firmware", "d21ap", "20H392", D21_SHA1)
+         self._images = (native_dmg, plus_dmg)
+         return self._images
+@@ -400,10 +417,15 @@ class Flow:
+             print("[+] Official firmware preparation was completed earlier.")
+             return
+         self.host_checks()
++        if BOARD == "n66map":
++            print("[!] N66mAP is a research target: upstream has not booted it on a TSMC phone.")
++            print("[!] Radio, Plus-screen extras and the Phone app are skipped in this build.")
+         if self.firmware_dir:
+-            names = [STOCK_NAME, D21_NAME, *{
++            names = [STOCK_NAME, *{
+                 entry["filename"] for entry in json.loads(
+                     (self.engine / "profiles/targets" / TARGET / "sources.lock.json").read_text())["sources"]}]
++            if BOARD == "n66ap":
++                names.append(D21_NAME)
+             missing = sorted(name for name in set(names) if not (self.firmware_dir / name).is_file())
+             if missing:
+                 raise RuntimeError("Selected firmware folder is missing: " + ", ".join(missing))
+@@ -414,7 +436,7 @@ class Flow:
+         if self.firmware_dir:
+             self.status["firmware_dir"] = str(self.firmware_dir)
+         self.save("prepare")
+-        print("[+] All four official firmware inputs and OS images are verified.")
++        print(f"[+] Official firmware inputs and OS images are verified ({BOARD_LABEL}).")
+ 
+     def engine_stage(self, name: str) -> dict:
+         path = self.engine / "work/targets" / TARGET / "state.json"
+@@ -443,7 +465,7 @@ class Flow:
+             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+             if json.loads(self.status_file.read_text()) != self.status:
+                 raise RuntimeError("Workspace changed in another process; retry the command")
+-            shutil.copy2(self.status_file, archive / "n66ap-flow.json")
++            shutil.copy2(self.status_file, archive / self.status_file.name)
+             boot = self.artifacts / "boot"
+             if boot.exists():
+                 boot.rename(archive / "boot")
+@@ -455,14 +477,14 @@ class Flow:
+             temporary.write_text(json.dumps(self.status, indent=2) + "\n")
+             temporary.replace(self.status_file)
+         print(f"[+] Saved the previous phone's boot bundle and progress at {archive}")
+-        print(f"[+] Using N66AP {ecid}; verified official firmware and stock RamDisk are retained.")
++        print(f"[+] Using {BOARD_LABEL} {ecid}; verified official firmware and stock RamDisk are retained.")
+         return True
+ 
+     def require_dfu(self, *, allow_new_install: bool = False) -> None:
+         tool = shutil.which("irecovery")
+         if not tool:
+             raise RuntimeError("The pinned build engine did not provide irecovery")
+-        print("Waiting for the iPhone 6s Plus N66AP in DFU mode (Ctrl-C cancels)...", flush=True)
++        print(f"Waiting for the iPhone 6s Plus {BOARD_LABEL} in DFU mode (Ctrl-C cancels)...", flush=True)
+         deadline = time.monotonic() + 180
+         while time.monotonic() < deadline:
+             usb = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w", "0"],
+@@ -476,8 +498,8 @@ class Flow:
+                 time.sleep(2)
+                 continue
+             fields = dict(line.split(": ", 1) for line in result.stdout.splitlines() if ": " in line)
+-            expected = {"MODE": "DFU", "PRODUCT": "iPhone8,2", "MODEL": "n66ap",
+-                        "CPID": "0x8000", "BDID": "0x06"}
++            expected = {"MODE": "DFU", "PRODUCT": "iPhone8,2", "MODEL": MODEL,
++                        "CPID": CPID, "BDID": "0x06"}
+             if result.returncode == 0 and all(fields.get(k) == v for k, v in expected.items()):
+                 ecid = fields.get("ECID", "")
+                 if ecid:
+@@ -487,17 +509,17 @@ class Flow:
+                         self.save("device")
+                         expected_ecid = int(ecid, 16)
+                     if int(ecid, 16) == expected_ecid:
+-                        print(f"[+] Verified N66AP DFU: {ecid}")
++                        print(f"[+] Verified {BOARD_LABEL} DFU: {ecid}")
+                         return
+                     if allow_new_install and self.separate_adopted_phone(ecid):
+                         self.save("device")
+                         return
+                     raise RuntimeError(
+-                        f"Connected N66AP ECID {ecid}; workspace belongs to {hex(expected_ecid)}. "
+-                        "For this other phone, run ./n66ap.sh full --workspace "
+-                        f"{shlex.quote(str(ROOT.parent / ('n66ap-' + hex(int(ecid, 16)))))}")
++                        f"Connected {BOARD_LABEL} ECID {ecid}; workspace belongs to {hex(expected_ecid)}. "
++                        f"For this other phone, run ./{BOARD}.sh full --workspace "
++                        f"{shlex.quote(str(ROOT.parent / (BOARD + '-' + hex(int(ecid, 16)))))}")
+             time.sleep(2)
+-        raise TimeoutError("N66AP DFU mode was not detected within three minutes")
++        raise TimeoutError(f"{BOARD_LABEL} DFU mode was not detected within three minutes")
+ 
+     def capture(self) -> None:
+         self.prepare()
+@@ -531,7 +553,7 @@ class Flow:
+         self.engine_command("capture")
+         record = self.engine_stage("capture")
+         if int(record["ecid"], 16) != self.expected_ecid() or not Path(record["ticket"]).is_file():
+-            raise RuntimeError("Stock capture did not match the verified N66AP phone")
++            raise RuntimeError(f"Stock capture did not match the verified {BOARD_LABEL} phone")
+         self.save("capture")
+         print("[+] Captured this phone's native SEP, ticket and N66 resources.")
+         print("Force-restart out of the stock SSH RamDisk. Enter DFU again before installation.")
+@@ -541,37 +563,44 @@ class Flow:
+         if self.done("build"):
+             sys.path.insert(0, str(ROOT / "scripts"))
+             from n66_boot_installed import check_import
+-            from n66_cli_extras import verify as verify_extras
+-            from n66_phone_app import verify as verify_phone
+-            from n66_install_radio_patch import verify_patch
+             check_import(self.artifacts / "boot")
+-            verify_patch(self.artifacts / "radio-patch")
+-            verify_extras(self.artifacts / "extras")
+-            verify_phone(self.artifacts / "phone")
++            if BOARD == "n66ap":
++                from n66_cli_extras import verify as verify_extras
++                from n66_phone_app import verify as verify_phone
++                from n66_install_radio_patch import verify_patch
++                verify_patch(self.artifacts / "radio-patch")
++                verify_extras(self.artifacts / "extras")
++                verify_phone(self.artifacts / "phone")
+             print("[+] Verified previously built N66 images and patches.")
+             return
+         self.engine_command("kernel-build", "--through", "NT7", "--package")
+         python = self.ensure_python()
+-        self.script("n66_package_radio_kernel.py", "--engine", str(self.engine),
+-                    "--python", str(python), "--out", str(self.artifacts / "n66-radio-kernel.raw"))
++        if BOARD == "n66ap":
++            self.script("n66_package_radio_kernel.py", "--engine", str(self.engine),
++                        "--python", str(python), "--out", str(self.artifacts / "n66-radio-kernel.raw"))
+         self.engine_command("build", "ios16-sshrd", "--replace")
+         self.engine_command("build", "ios16", "--replace")
+         self.engine_command("prepare-install")
+         native_dmg, plus_dmg = self.firmware_images()
+-        self.script("n66_prepare_radio.py", "--engine", str(self.engine),
+-                    "--stock-os-dmg", str(native_dmg), "--work", str(self.artifacts / "radio-work"),
+-                    "--out", str(self.artifacts / "radio-patch"))
+-        self.script("n66_cli_extras.py", "stage", "--d21-ipsw", str(self.plus_ipsw()),
+-                    "--d21-os-dmg", str(plus_dmg), "--stock-os-dmg", str(native_dmg),
+-                    "--package", str(self.artifacts / "extras"))
+-        self.script("n66_phone_app.py", "stage", "--d21-ipsw", str(self.plus_ipsw()),
+-                    "--d21-os-dmg", str(plus_dmg), "--package", str(self.artifacts / "phone"))
++        if BOARD == "n66ap":
++            self.script("n66_prepare_radio.py", "--engine", str(self.engine),
++                        "--stock-os-dmg", str(native_dmg), "--work", str(self.artifacts / "radio-work"),
++                        "--out", str(self.artifacts / "radio-patch"))
++            self.script("n66_cli_extras.py", "stage", "--d21-ipsw", str(self.plus_ipsw()),
++                        "--d21-os-dmg", str(plus_dmg), "--stock-os-dmg", str(native_dmg),
++                        "--package", str(self.artifacts / "extras"))
++            self.script("n66_phone_app.py", "stage", "--d21-ipsw", str(self.plus_ipsw()),
++                        "--d21-os-dmg", str(plus_dmg), "--package", str(self.artifacts / "phone"))
+         source = self.engine / "output/targets" / TARGET / "ios16"
+         self.script("n66_boot_installed.py", "import", "--from", str(source),
+                     "--gaster", str(self.engine / "Darwin/gaster"),
+                     "--out", str(self.artifacts / "boot"), "--replace")
+         self.save("build")
+-        print("[+] Device-bound boot images, installation media, radio patch and Plus resources are ready.")
++        if BOARD == "n66ap":
++            print("[+] Device-bound boot images, installation media, radio patch and Plus resources are ready.")
++        else:
++            print("[+] Research TSMC build ready: boot images and installation media only "
++                  "(radio/Plus extras are not ported yet).")
+ 
+     def sshpass(self) -> Path:
+         candidate = self.engine / "Darwin/sshpass"
+@@ -623,16 +652,17 @@ class Flow:
+             self.engine_command("n66-check-ramdisk")
+             print("[+] Reusing the running installer RamDisk verified for this phone.")
+         self.engine_command("n66-install")
+-        udid = self.ssh_is_ramdisk()
+-        common = ("--sshpass", str(self.sshpass()), "--udid", udid)
+-        self.script("n66_install_radio_patch.py", "install", "--patch-dir",
+-                    str(self.artifacts / "radio-patch"), *common)
+-        self.script("n66_cli_extras.py", "install", "--package",
+-                    str(self.artifacts / "extras"), *common)
+-        self.script("n66_phone_app.py", "install", "--package",
+-                    str(self.artifacts / "phone"), *common)
++        if BOARD == "n66ap":
++            udid = self.ssh_is_ramdisk()
++            common = ("--sshpass", str(self.sshpass()), "--udid", udid)
++            self.script("n66_install_radio_patch.py", "install", "--patch-dir",
++                        str(self.artifacts / "radio-patch"), *common)
++            self.script("n66_cli_extras.py", "install", "--package",
++                        str(self.artifacts / "extras"), *common)
++            self.script("n66_phone_app.py", "install", "--package",
++                        str(self.artifacts / "phone"), *common)
+         self.save("install")
+-        print("[+] N66AP 20H392 is installed on disk1s8. Force-restart into DFU for first boot.")
++        print(f"[+] {BOARD_LABEL} 20H392 is installed on disk1s8. Force-restart into DFU for first boot.")
+ 
+     def adopt(self) -> None:
+         from n66_boot_installed import check_import, import_bundle
+@@ -666,6 +696,9 @@ class Flow:
+             self.ensure_engine()
+         self.require_dfu()
+         options = ["boot", "--bundle", str(self.artifacts / "boot")]
++        if BOARD == "n66map":
++            # No radio patch on the TSMC research build, so BasebandVersion is absent.
++            options.append("--no-baseband-check")
+         if self.done("adopt") and not self.done("install"):
+             options += ["--wait-seconds", "0"]
+         self.script("n66_boot_installed.py", *options)
+@@ -677,8 +710,9 @@ class Flow:
+         if self.done("package-manager"):
+             self.script("n66_start_root_bridge.py", "--bundle", str(self.artifacts / "boot"),
+                         "--sshpass", str(self.sshpass()))
+-        print("[+] N66AP iOS 16.7.16 booted. Complete Setup Assistant on the phone.")
+-        print("If the Phone icon is absent after Setup and Procursus is installed, run: ./n66ap.sh register-phone")
++        print(f"[+] {BOARD_LABEL} iOS 16.7.16 booted. Complete Setup Assistant on the phone.")
++        if BOARD == "n66ap":
++            print("If the Phone icon is absent after Setup and Procursus is installed, run: ./n66ap.sh register-phone")
+         if self.status.get("sileo_setup") and not self.done("sileo-setup"):
+             try:
+                 self.configure_sileo()
+@@ -688,7 +722,7 @@ class Flow:
+ 
+     def installed_device_udid(self) -> str:
+         if not self.done("install"):
+-            raise RuntimeError("Install the N66AP system before running this command")
++            raise RuntimeError(f"Install the {BOARD_LABEL} system before running this command")
+         self.ensure_engine()
+         tool = shutil.which("idevice_id")
+         info = shutil.which("ideviceinfo")
+@@ -709,7 +743,7 @@ class Flow:
+             except ValueError:
+                 continue
+         if len(matches) != 1:
+-            raise RuntimeError("The installed N66AP phone is not uniquely available over USB")
++            raise RuntimeError(f"The installed {BOARD_LABEL} phone is not uniquely available over USB")
+         return matches[0]
+ 
+     def register_phone(self) -> None:
+@@ -732,7 +766,7 @@ class Flow:
+     def show_status(self) -> None:
+         if self.status_file.exists():
+             self.status = json.loads(self.status_file.read_text())
+-        print("N66AP 20H392 workflow")
++        print(f"{BOARD_LABEL} 20H392 workflow")
+         print(f"Workspace: {self.workspace}")
+         if self.status.get("device_ecid"):
+             print(f"Device ECID: {self.status['device_ecid']}")
+@@ -753,12 +787,12 @@ def choose_firmware_source(args: argparse.Namespace) -> None:
+         return
+     while True:
+         print("\nOfficial firmware source")
+-        print("  1. Use four IPSWs already in one folder")
++        print("  1. Use the required IPSWs already in one folder")
+         print("  2. Download missing IPSWs")
+         print("  3. Cancel")
+         choice = builtins.input("Select 1-3: ").strip()
+         if choice == "1":
+-            folder = Path(builtins.input("Folder containing the four IPSWs: ").strip()).expanduser()
++            folder = Path(builtins.input("Folder containing the required IPSWs: ").strip()).expanduser()
+             if folder.is_dir():
+                 args.firmware_dir = folder.resolve()
+                 return
+@@ -776,9 +810,9 @@ def main() -> None:
+     ap.add_argument("command", nargs="?", default="menu",
+                     choices=("menu", "doctor", "prepare", "capture", "build", "install", "adopt", "boot",
+                              "register-phone", "configure-sileo", "full", "status"))
+-    ap.add_argument("--workspace", type=Path, default=ROOT.parent / "n66ap-cli-work")
++    ap.add_argument("--workspace", type=Path, default=ROOT.parent / f"{BOARD}-cli-work")
+     ap.add_argument("--engine", type=Path, help="Use an existing pinned Plusra1n source checkout")
+-    ap.add_argument("--firmware-dir", type=Path, help="Directory with the four official IPSWs")
++    ap.add_argument("--firmware-dir", type=Path, help="Directory with the required official IPSWs")
+     ap.add_argument("--existing-bundle", type=Path, help="Previously verified device-bound N66 boot bundle")
+     args = ap.parse_args()
+ 
+@@ -801,7 +835,7 @@ def main() -> None:
+                 "6": ("Register Phone app (existing Procursus)", "register-phone"),
+                 "7": ("Set up Sileo (existing Procursus)", "configure-sileo")}
+     while True:
+-        print("\nN66AP iOS 16.7.16 installer")
++        print(f"\n{BOARD_LABEL} iOS 16.7.16 installer")
+         print("  1. Build and install (resumes saved progress)")
+         print("  2. Tethered boot")
+         print("  3. Show progress")
+diff --git a/tests/test_n66map_board.py b/tests/test_n66map_board.py
+new file mode 100644
+index 0000000..5ca9c29
+--- /dev/null
++++ b/tests/test_n66map_board.py
+@@ -0,0 +1,96 @@
++"""Board selection and TSMC receipt checks for the N66mAP research path."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def run_python(code: str, board: str) -> subprocess.CompletedProcess:
++    env = {**os.environ, "N66_BOARD": board}
++    return subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
++                          capture_output=True, text=True)
++
++
++class BoardSelectionTests(unittest.TestCase):
++    def test_default_board_is_samsung(self) -> None:
++        result = run_python(
++            "import sys; sys.path.insert(0,'scripts'); import n66_full_cli as m; "
++            "print(m.BOARD, m.TARGET, m.CPID)", "")
++        # An empty value is not a valid board; the default only applies when unset.
++        self.assertNotEqual(result.returncode, 0)
++
++    def test_tsmc_constants(self) -> None:
++        result = run_python(
++            "import sys; sys.path.insert(0,'scripts'); import n66_full_cli as m; "
++            "print(m.BOARD, m.TARGET, m.MODEL, m.CPID, m.BOARD_LABEL)", "n66map")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "n66map n66map-20H392 n66map 0x8003 N66mAP")
++
++    def test_invalid_board_is_rejected(self) -> None:
++        result = run_python(
++            "import sys; sys.path.insert(0,'scripts'); import n66_full_cli", "n66x")
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn("N66_BOARD", result.stderr)
++
++
++class TsmcBundleTests(unittest.TestCase):
++    def test_tsmc_bundle_accepts_its_own_kernel_hash(self) -> None:
++        with tempfile.TemporaryDirectory() as temporary:
++            folder = Path(temporary)
++            images = ("iBSS.img4", "iBEC.img4", "devicetree.img4",
++                      "trustcache.img4", "sep.img4", "kernelcache.img4")
++            records = {}
++            for name in images:
++                (folder / name).write_bytes(b"image-" + name.encode())
++                records[name] = {"sha256": hashlib.sha256((folder / name).read_bytes()).hexdigest()}
++            receipt = {
++                "stage": "ios16", "version": "16.7.16", "real_product": "iPhone8,2",
++                "real_model": "n66map", "cpid": "0x8003", "root_volume": "/dev/disk1s8",
++                "kernel_raw_sha256": "1" * 64, "boot_args": "rd=disk1s8 debug=0x2014e",
++                "images": records,
++            }
++            (folder / "receipt.json").write_text(json.dumps(receipt))
++            code = (
++                "import sys; sys.path.insert(0,'%s'); import n66_boot_installed as b; "
++                "r=b.check_bundle(__import__('pathlib').Path(%r)); print(r['real_model'])" % (
++                    str(ROOT / "scripts"), str(folder)))
++            result = run_python(code, "n66map")
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertIn("n66map", result.stdout)
++
++    def test_samsung_bundle_still_requires_the_pinned_kernel(self) -> None:
++        with tempfile.TemporaryDirectory() as temporary:
++            folder = Path(temporary)
++            images = ("iBSS.img4", "iBEC.img4", "devicetree.img4",
++                      "trustcache.img4", "sep.img4", "kernelcache.img4")
++            records = {}
++            for name in images:
++                (folder / name).write_bytes(b"image-" + name.encode())
++                records[name] = {"sha256": hashlib.sha256((folder / name).read_bytes()).hexdigest()}
++            receipt = {
++                "stage": "ios16", "version": "16.7.16", "real_product": "iPhone8,2",
++                "real_model": "n66ap", "cpid": "0x8000", "root_volume": "/dev/disk1s8",
++                "kernel_raw_sha256": "2" * 64, "boot_args": "rd=disk1s8 debug=0x2014e",
++                "images": records,
++            }
++            (folder / "receipt.json").write_text(json.dumps(receipt))
++            code = (
++                "import sys; sys.path.insert(0,'%s'); import n66_boot_installed as b; "
++                "b.check_bundle(__import__('pathlib').Path(%r))" % (
++                    str(ROOT / "scripts"), str(folder)))
++            result = run_python(code, "n66ap")
++            self.assertNotEqual(result.returncode, 0)
++            self.assertIn("kernel_raw_sha256", result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()

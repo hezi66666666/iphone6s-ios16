@@ -170,6 +170,7 @@ setup_tools() (
 )
 
 setup_tools
+python3 tools/decode_profiles.py
 
 option_se_version="${IOS_VERSION:-}"
 if [[ -z "$option_se_version" ]]; then

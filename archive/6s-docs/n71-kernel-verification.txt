@@ -1,0 +1,76 @@
+# N71 kernel-stage verification log
+# date: 2026-12-11  (host: linux, tools rebuilt from patchsrc)
+
+## 1. kexts present in 6s 15.8.8 kernelcache.release.n71
+com.apple.driver.AppleSN2400Charger            load=0xfffffff0054f6d40 size=0x10c5 sha256=c425a59fb0a8bf33
+com.apple.driver.AppleCS35L19Amp               load=0xfffffff0057ad9c0 size=0x940 sha256=e512c8c9acd62327
+com.apple.driver.AppleChestnutDisplayPMU       load=0xfffffff005821bc0 size=0x7fb sha256=cd0ec73e7a4635f6
+com.apple.driver.AppleD2255PMU                 load=0xfffffff0059cbc80 size=0x1de8 sha256=9e0ad6fd416e99ba
+com.apple.driver.AppleCS42L71Audio             load=0xfffffff005a6b900 size=0x2a3b sha256=ab9d85b642c8bbdb
+com.apple.driver.ApplePinotLCD                 load=0xfffffff005a89980 size=0x6ca sha256=43ee803f1e16136f
+
+## 2. same kexts absent from iPad 5 16.1 kernelcache.release.ipad6f
+no matching kext found
+
+## 3. 6s device tree strings
+pmu,d2255            count=1
+pmu,d2365            count=0
+multi-touch,n71      count=1
+multi-touch,n71,2    count=1
+
+## 4. pmuhax on iPad kernel
+GUARD hook file +0x16006d8; stub +0x878264; native cleanup +0x16007c8. Empty sample -> release temporary array and return NULL. Hardware testing pending.
+Wrote /tmp/log-k1.patch (44531712 bytes). IONameMatch: pmu,d2255. Hardware validation pending.
+
+## 5. kextport: iPad kernel + 6s donor
+AppleChestnutDisplayPMU: load=fffffff005821bc0 size=7fb kmod=fffffff007a33040 segs=5
+ApplePinotLCD: load=fffffff005a89980 size=6ca kmod=fffffff007ada180 segs=5
+AppleSN2400Charger: load=fffffff0054f6d40 size=10c5 kmod=fffffff0079b0880 segs=5
+Free gaps: TEXT_EXEC=189, PRELINK_TEXT=1, PRELINK_DATA=3, DATA_CONST=1
+
+## 6. audioport with 6s donor (expected rejection)
+    raise RuntimeError(message)
+RuntimeError: Donor kernel does not match the profiled SE 15.8.8 kernel
+
+## 7. audioport with SE donor
+exit=0
+  "replaced_bundle": "com.apple.driver.AppleCS42L81Audio",
+  "replaced_bundle": "com.apple.driver.AppleANXDPTX",
+
+## 8. mthax-n71 on the patched kernel
+Installed full N71 SPI personalities: C1F5B,1 / C1F5B,2, size-id=2, FLL=0x17d3.
+Output: /tmp/log-k4.patch (44531712 bytes, unchanged size). External mtprops/firmware are still required.
+
+## 9. personality counts before/after mthax-n71
+/tmp/log-k3b.patch multi-touch,n71= 0 C1F5B= 0 C1,J72= 1
+/tmp/log-k4.patch multi-touch,n71= 2 C1F5B= 2 C1,J72= 0
+
+## 10. cross-version: iPad 16.6 kernel (20G75)
+com.apple.driver.AppleMultitouchSPIC1F15   present, personality C1,J72
+com.apple.driver.AppleD2365PMU             present
+AppleChestnutDisplayPMU / ApplePinotLCD / AppleSN2400Charger / AppleCS42L71Audio   absent
+mthax-n71 on 16.6 kernel: exit=0, output 44,974,080 bytes
+after: AppleMultitouchSPIC1F15 = C1,N71 / C1,N71,2, no C1,J72
+
+## 11. rootfs asset source check
+iPhone 8 16.1 rootfs (078-65562-105.dmg):
+  CMCapture.framework: D20, D201, T8120SIM, T8110SIM only (no N69/N71)
+  LaunchDaemons: com.apple.jetsamproperties.D20.plist, D201.plist only
+6s 15.8.8 rootfs (098-68805-067.dmg):
+  CMCapture.framework/N71:  CameraSetup.plist 10732, AVCaptureSession.plist 6834
+  CMCapture.framework/N71m: CameraSetup.plist 10732, AVCaptureSession.plist 6834
+  LaunchDaemons: com.apple.jetsamproperties.N71.plist, N71m.plist (145487 each)
+  /usr/share/firmware/wifi: C-4350__s-C5, C-4350__s-C2
+=> the `.*n71.*` sweep is the actual source of N71 device assets; do not remove it.
+
+## 12. build-ipsw.sh self-check
+bash -n: OK
+clean clone at upstream a250c99 + `git am iphone6s-ios16-n71.patch`: OK (3 commits)
+build-ipsw.sh mode after am: 100755
+mthax-n71.c compiled from the patched tree; ran on the 16.6 kernel: OK
+
+## 13. baseband kext gap
+6s 15.8.8 kernel has AppleBasebandN71, AppleBasebandPCI,
+AppleBasebandPCIMAVControl, AppleBasebandPCIMAVPDP.
+iPad 16.1/16.6 kernels have AppleBasebandN61 only; kextport ports only the
+three display/charger kexts. Cellular is not expected to work in this build.
