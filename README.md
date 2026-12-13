@@ -39,6 +39,14 @@ The 6s path is a bring-up scaffold: kernel stages are verified against the real
 See [docs/PORT_6S.md](docs/PORT_6S.md) for the evidence table and the exact
 list of remaining risks.
 
+## Validated 6s boot runbook
+
+The chain that actually reached the iOS 16.7.16 lock screen on an N71AP iPhone
+6s is documented separately in [docs/BOOT_6S.md](docs/BOOT_6S.md). It uses
+yigitzra1n + a hybrid system image, not the IPSW produced by this builder.
+Device-unique identifiers (ECID / UDID / serial) are intentionally redacted
+there.
+
 # Requirements
 
 A Mac/Hackintosh on macOS 12 Monterey or newer. macOS 12 works (the builder only needs `hdiutil`, `asr`, `plutil`, and the Command Line Tools `python3` 3.9); macOS 14+ is upstream's recommendation.
@@ -144,4 +152,3 @@ The upstream repository does not ship a `LICENSE` file, so this fork does not
 relicense upstream code. The N71/N71m device profile, touch transplant,
 macOS 12 compatibility changes and 6s documentation are published for research
 and testing; no warranty is provided.
-
