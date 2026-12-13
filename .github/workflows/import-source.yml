@@ -15,28 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check whether the source is already present
-        id: check
-        run: |
-          if [ -f build-ipsw.sh ]; then
-            echo "already=1" >> "$GITHUB_OUTPUT"
-          else
-            echo "already=0" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Download the source snapshot
-        if: steps.check.outputs.already == '0'
         run: |
-          curl -fL --retry 3 -o /tmp/source.zip https://aka.doubaocdn.com/s/EES9A3OUc2
+          curl -fL --retry 3 -o /tmp/source.zip https://aka.doubaocdn.com/s/iUMvDqNPKF
           unzip -q /tmp/source.zip -d /tmp/source
 
       - name: Copy the snapshot into the repository
-        if: steps.check.outputs.already == '0'
         run: |
           rsync -a --exclude='.git' /tmp/source/iphone6s-ios16/ ./
 
       - name: Commit the imported source
-        if: steps.check.outputs.already == '0'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
